@@ -6,7 +6,52 @@
 //! pinned buffer's cudaHostRegister must find the same runtime llama.cpp uses.
 
 use std::path::{Path, PathBuf};
-use std::{env, fs};
+use std::{env, fs, process};
+
+/// Fixes to the pinned llama.cpp that live in this repo's history instead of
+/// an unpublished llama.cpp commit, so a fresh recursive clone can build them
+/// (issue #3). The submodule stays at the published upstream SHA; each
+/// `patches/llama.cpp/*.patch` is applied to the submodule's worktree here,
+/// before cmake runs. Idempotent: a patch already applied to the worktree is
+/// skipped, so repeated builds and `cargo` reruns are fine.
+fn apply_vendor_patches(root: &Path, manifest: &Path) {
+    let dir = manifest.join("../../patches/llama.cpp");
+    let mut patches: Vec<PathBuf> = match fs::read_dir(&dir) {
+        Ok(rd) => rd
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|e| e == "patch"))
+            .collect(),
+        Err(_) => return,
+    };
+    if patches.is_empty() {
+        return;
+    }
+    patches.sort();
+    let git = |args: &[&str]| {
+        process::Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(args)
+            .status()
+            .unwrap_or_else(|e| panic!("running git {:?} in vendor/llama.cpp: {e}", args))
+    };
+    for p in &patches {
+        println!("cargo:rerun-if-changed={}", p.display());
+        // git apply --check --reverse succeeds exactly when the patch is
+        // already applied to the worktree; --check succeeds when it applies.
+        if git(&["apply", "--check", "--reverse", &p.display().to_string()]).success() {
+            continue;
+        }
+        if !git(&["apply", "--check", &p.display().to_string()]).success() {
+            panic!(
+                "{}: does not apply to vendor/llama.cpp (wrong submodule revision? run git submodule update --init)",
+                p.display()
+            );
+        }
+        git(&["apply", &p.display().to_string()]);
+    }
+}
 
 fn main() {
     let manifest = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
@@ -14,6 +59,7 @@ fn main() {
         .join("../../vendor/llama.cpp")
         .canonicalize()
         .expect("vendor/llama.cpp missing: git submodule update --init");
+    apply_vendor_patches(&root, &manifest);
     for f in ["wrapper.h", "shim/fit.cpp"] {
         println!("cargo:rerun-if-changed={f}");
     }

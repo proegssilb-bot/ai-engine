@@ -1,0 +1,61 @@
+From a39419f64700b0888af2f0ab4670c3acb364a003 Mon Sep 17 00:00:00 2001
+From: "Coder agent (minifig/ai-engine)"
+ <ai-engine.minifig@coder-agent.invalid>
+Date: Mon, 7 Dec 2026 02:13:55 +0000
+Subject: [PATCH] ggml-cuda: don't abort when the only visible GPU has no
+ memory (ai-engine #3)
+
+ggml_backend_cuda_device_get_memory selected its device through
+ggml_cuda_set_device, whose CUDA_CHECK aborts the process on any error.
+With the only visible GPU exhausted by another process the driver can
+refuse the switch, so the worker died with SIGABRT before llama.cpp's
+existing 0/0-memory handling could place the model on the host instead.
+
+Select the device locally for this query instead, capturing the errors
+from cudaGetDevice, cudaSetDevice and cudaMemGetInfo; on any of them,
+clear the error and report 0/0 with a warning naming the device, so
+automatic placement can skip it. The success path (UMA accounting and
+the virtual-device share split) is unchanged, and ggml_cuda_set_device
+itself is untouched for the execution paths.
+
+See proegssilb/ai-engine#3.
+---
+ ggml/src/ggml-cuda/ggml-cuda.cu | 20 +++++++++++++++++---
+ 1 file changed, 17 insertions(+), 3 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index 540c53614..1f6679f9c 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -6105,11 +6105,25 @@ static bool ggml_backend_cuda_get_available_uma_memory(long * available_memory_k
+ 
+ static void ggml_backend_cuda_device_get_memory(ggml_backend_dev_t dev, size_t * free, size_t * total) {
+     ggml_backend_cuda_device_context * ctx = (ggml_backend_cuda_device_context *)dev->context;
+-    ggml_cuda_set_device(ctx->device);
+-    cudaError_t err = cudaMemGetInfo(free, total);
++    // Select this device locally instead of through the aborting
++    // ggml_cuda_set_device: on a device that is out of memory the driver may
++    // refuse the switch, and aborting here would kill the process before any
++    // caller can fall back. Report 0/0 instead, so automatic placement can
++    // skip this device.
++    int current_device;
++    cudaError_t err = cudaGetDevice(&current_device);
++    if (err == cudaSuccess) {
++        const int physical_device = ggml_cuda_get_physical_device(ctx->device);
++        if (physical_device != current_device) {
++            err = cudaSetDevice(physical_device);
++        }
++    }
++    if (err == cudaSuccess) {
++        err = cudaMemGetInfo(free, total);
++    }
+     if (err != cudaSuccess) {
+         (void)cudaGetLastError();
+-        GGML_LOG_WARN("%s: cudaMemGetInfo failed (%s), returning 0/0\n", __func__, cudaGetErrorString(err));
++        GGML_LOG_WARN("%s: device %s did not report memory (CUDA error: %s), returning 0/0; automatic placement will not use this device\n", __func__, ggml_backend_dev_name(dev), cudaGetErrorString(err));
+         *free = 0;
+         *total = 0;
+         return;
+-- 
+2.47.3
+
