@@ -49,7 +49,12 @@ fn apply_vendor_patches(root: &Path, manifest: &Path) {
                 p.display()
             );
         }
-        git(&["apply", &p.display().to_string()]);
+        // The preflight can still lose the race with the worktree (read-only
+        // tree, I/O error, a concurrent build): never compile an unfixed
+        // tree silently.
+        if !git(&["apply", &p.display().to_string()]).success() {
+            panic!("{}: git apply failed on vendor/llama.cpp", p.display());
+        }
     }
 }
 
