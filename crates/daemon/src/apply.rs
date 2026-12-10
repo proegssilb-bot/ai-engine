@@ -33,11 +33,17 @@ pub type Usage = BTreeMap<String, u64>;
 /// breakdown (weights, KV cache and scratch); in RAM, the RAM tier's weights
 /// plus the host's KV cache and scratch. The disk tier isn't counted: it's
 /// the mapped file, which the kernel can always drop.
+///
+/// A device row's need counts whatever its `total` reads: llama.cpp's dry run
+/// calls `ggml_backend_dev_memory` directly, bypassing the NVML fallback in
+/// `aie_llama::devices()`, so on the original failure a busy GPU's `CUDA0`
+/// row can have `total == 0` while its allocation needs are real (#4). The
+/// final zero-value retention drops the devices a plan doesn't use.
 pub fn usage(a: &Anatomy, plan: &Plan, measured: &[Measured]) -> Usage {
     let mut u = Usage::new();
     for m in measured {
         match m.kind.as_str() {
-            "device" if m.total > 0 => *u.entry(m.name.clone()).or_default() += m.need(),
+            "device" => *u.entry(m.name.clone()).or_default() += m.need(),
             "host" => *u.entry(RAM.into()).or_default() += m.context + m.compute,
             _ => {}
         }
@@ -227,6 +233,70 @@ mod tests {
                 "b: GPU 1 doesn't exist on this machine"
             ]
         );
+    }
+
+    #[test]
+    fn a_busy_gpus_dry_run_row_counts_its_need_despite_a_zero_total() {
+        // llama.cpp's dry run calls ggml_backend_dev_memory directly, bypassing
+        // the NVML fallback in aie_llama::devices(): on the original failure
+        // its CUDA0 row can have total 0 while the allocation needs are real
+        // (#4). usage() must still count the need, and the check must then fit
+        // it against the probe's recovered capacity: an over-capacity edit does
+        // not fit.
+        let part = |name: &str, layer: Option<u32>, bytes: u64| aie_anatomy::Part {
+            name: name.into(),
+            subsystem: aie_anatomy::Subsystem::Attention,
+            layer,
+            ty: aie_gguf::GgmlType::F32,
+            bytes,
+        };
+        let a = Anatomy {
+            architecture: "t".into(),
+            layers: 1,
+            embedding_len: None,
+            context_train: None,
+            moe: None,
+            kv: None,
+            parts: vec![part("blk.0.attn_q.weight", Some(0), 12 * G)],
+        };
+        let plan = Plan {
+            layer_home: vec![Tier::Gpu(0)],
+            tensors: [("blk.0.attn_q.weight".to_string(), Tier::Gpu(0))].into(),
+            n_ctx: 1,
+            expert_cache_bytes: 0,
+            allow_repack: false,
+            host_node: None,
+        };
+        let measured = [
+            Measured {
+                name: "CUDA0".into(),
+                kind: "device".into(),
+                total: 0,
+                free: 0,
+                model: 12 * G,
+                context: 0,
+                compute: 0,
+            },
+            Measured {
+                name: "Host".into(),
+                kind: "host".into(),
+                total: 0,
+                free: 0,
+                model: 0,
+                context: 0,
+                compute: 0,
+            },
+        ];
+        let usage = usage(&a, &plan, &measured);
+        // The GPU's need is present even though the dry-run row's total reads 0.
+        assert_eq!(usage.get("CUDA0"), Some(&(12 * G)));
+        // ... and an over-capacity edit does not fit against the recovered
+        // capacity the probe reports (error: null, nonzero total/free).
+        let devices = [dev("CUDA0", 8 * G, 4 * G)];
+        let edits = [("a".to_string(), Ok(usage))];
+        let c = check(&devices, &edits, &[]);
+        assert!(!c.fits);
+        assert_eq!(c.devices[0].need, 12 * G);
     }
 
     #[test]
