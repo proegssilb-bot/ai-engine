@@ -383,22 +383,42 @@ async fn prepare(st: &State, edits: Vec<Edit>) -> Vec<Prepared> {
     futures_util::future::join_all(edits.into_iter().map(one)).await
 }
 
+/// The GPU devices a placement check competes for, from a probe. A device
+/// whose memory couldn't be measured fails the check closed here, naming it
+/// and why, rather than being read as a zero-capacity card (#4).
+fn gpu_devices(probe: &Value) -> Result<Vec<crate::apply::Device>, ApiError> {
+    let mut devices = Vec::new();
+    let mut unavailable = Vec::new();
+    for d in probe["devices"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|d| d["gpu"].as_bool() == Some(true))
+    {
+        match d["error"].as_str() {
+            Some(e) => unavailable.push(format!("{}: {e}", d["name"].as_str().unwrap_or_default())),
+            None => devices.push(crate::apply::Device {
+                name: d["name"].as_str().unwrap_or_default().to_string(),
+                total: d["total"].as_u64().unwrap_or(0),
+                free: d["free"].as_u64().unwrap_or(0),
+            }),
+        }
+    }
+    if !unavailable.is_empty() {
+        return Err(ApiError::bad_request(format!(
+            "a GPU's memory couldn't be measured, so placements can't be checked: {}",
+            unavailable.join("; ")
+        )));
+    }
+    Ok(devices)
+}
+
 async fn check_prepared(
     st: &State,
     prepared: &[Prepared],
 ) -> Result<crate::apply::Check, ApiError> {
     let probe = probe(&st.0.cfg.worker_exe).await?;
-    let mut devices: Vec<crate::apply::Device> = probe["devices"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|d| d["gpu"].as_bool() == Some(true))
-        .map(|d| crate::apply::Device {
-            name: d["name"].as_str().unwrap_or_default().to_string(),
-            total: d["total"].as_u64().unwrap_or(0),
-            free: d["free"].as_u64().unwrap_or(0),
-        })
-        .collect();
+    let mut devices: Vec<crate::apply::Device> = gpu_devices(&probe)?;
     devices.push(crate::apply::Device {
         name: crate::apply::RAM.into(),
         total: probe["ram"]["total"].as_u64().unwrap_or(0),
@@ -613,6 +633,32 @@ mod tests {
                 part("c", Subsystem::DenseFfn, 40),
             ],
         }
+    }
+
+    #[test]
+    fn an_unqueryable_gpu_fails_the_check_instead_of_reading_as_zero_capacity() {
+        // json! doesn't evaluate shift expressions in value position: bind them.
+        let (total, free) = (32 << 30, 20 << 30);
+        let probe = json!({ "devices": [
+            { "name": "CUDA0", "total": 0, "free": 0, "gpu": true, "error": "out of memory" },
+            { "name": "CUDA1", "total": total, "free": free, "gpu": true },
+        ]});
+        let err = gpu_devices(&probe).unwrap_err();
+        assert_eq!(err.0, 400);
+        assert!(
+            err.1.contains("CUDA0") && err.1.contains("out of memory"),
+            "{}",
+            err.1
+        );
+        // A healthy probe keeps its numbers.
+        let ok = json!({ "devices": [
+            { "name": "CUDA0", "total": total, "free": free, "gpu": true, "error": null },
+        ]});
+        let devices = gpu_devices(&ok).unwrap();
+        assert_eq!(
+            (devices[0].name.as_str(), devices[0].total, devices[0].free),
+            ("CUDA0", total, free)
+        );
     }
 
     #[test]

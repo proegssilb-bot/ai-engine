@@ -71,7 +71,7 @@ pub fn probe() -> serde_json::Value {
         .map(|d| {
             // unknown stays unknown here: the UI decides where such a device goes
             let node = d.pci_bus_id.as_deref().and_then(|p| numa::pci_node_opt(Path::new("/"), p));
-            serde_json::json!({ "name": d.name, "description": d.description, "total": d.total, "free": d.free, "gpu": d.is_gpu, "pci_bus_id": d.pci_bus_id, "numa_node": node })
+            serde_json::json!({ "name": d.name, "description": d.description, "total": d.total, "free": d.free, "gpu": d.is_gpu, "pci_bus_id": d.pci_bus_id, "numa_node": node, "error": d.memory_error })
         })
         .collect();
     let m = machine();

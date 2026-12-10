@@ -19,6 +19,8 @@ pub mod pinned;
 pub mod residency;
 pub mod verify;
 
+mod nvml;
+
 pub use context::{Context, ContextParams, Sampling};
 pub use model::{LoadOptions, Model};
 
@@ -37,6 +39,7 @@ pub mod sys {
     include!(concat!(env!("OUT_DIR"), "/bindings.rs"));
 }
 
+use std::collections::BTreeMap;
 use std::ffi::CStr;
 use std::fmt;
 use std::sync::Once;
@@ -136,6 +139,10 @@ pub struct Device {
     pub is_gpu: bool,
     /// PCI address as ggml reports it (`0000:c1:00.0`), when it knows one.
     pub pci_bus_id: Option<String>,
+    /// Why the device's memory couldn't be queried, when neither ggml's
+    /// `cudaMemGetInfo` nor the NVML fallback could read it: a `0/0` is a
+    /// failed query, not a measurement, so it must never pass as one (#4).
+    pub memory_error: Option<String>,
 }
 
 fn dev_count() -> usize {
@@ -145,45 +152,213 @@ fn dev_count() -> usize {
 }
 
 /// Devices llama.cpp can use, in its order (GPU index = position among GPUs).
+///
+/// A CUDA GPU whose ggml memory query failed (`0/0`, e.g. a card too busy for
+/// a CUDA context) gets its numbers from the driver's NVML instead; when that
+/// fails too, the device carries a [`Device::memory_error`] saying why (#4).
 pub fn devices() -> Vec<Device> {
     init();
     // Backends can log while reporting memory.
     let _log = log_read();
+    let mut rows: Vec<Device> = Vec::new();
     // SAFETY: `init()` ran above, so the device registry is set up; every index is below
     // ggml_backend_dev_count(), so each `d` is a registered device. `props` is zeroed first,
     // which is a valid value for this plain struct of pointers, sizes and flags, and ggml fills
     // it in. The returned strings are NUL-terminated and owned by the device, which lives for
     // the process; they're copied before returning.
     unsafe {
-        (0..sys::ggml_backend_dev_count())
-            .map(|i| {
-                let d = sys::ggml_backend_dev_get(i);
-                let (mut free, mut total) = (0usize, 0usize);
-                sys::ggml_backend_dev_memory(d, &mut free, &mut total);
-                let mut props: sys::ggml_backend_dev_props = std::mem::zeroed();
-                sys::ggml_backend_dev_get_props(d, &mut props);
-                let pci_bus_id = (!props.device_id.is_null()).then(|| {
-                    CStr::from_ptr(props.device_id)
-                        .to_string_lossy()
-                        .to_lowercase()
-                });
-                Device {
-                    name: CStr::from_ptr(sys::ggml_backend_dev_name(d))
-                        .to_string_lossy()
-                        .into_owned(),
-                    description: CStr::from_ptr(sys::ggml_backend_dev_description(d))
-                        .to_string_lossy()
-                        .into_owned(),
-                    free: free as u64,
-                    total: total as u64,
-                    is_gpu: sys::ggml_backend_dev_type(d)
-                        == sys::ggml_backend_dev_type_GGML_BACKEND_DEVICE_TYPE_GPU,
-                    pci_bus_id,
-                }
-            })
-            .collect()
+        for i in 0..sys::ggml_backend_dev_count() {
+            let d = sys::ggml_backend_dev_get(i);
+            let (mut free, mut total) = (0usize, 0usize);
+            sys::ggml_backend_dev_memory(d, &mut free, &mut total);
+            let mut props: sys::ggml_backend_dev_props = std::mem::zeroed();
+            sys::ggml_backend_dev_get_props(d, &mut props);
+            let pci_bus_id = (!props.device_id.is_null()).then(|| {
+                CStr::from_ptr(props.device_id)
+                    .to_string_lossy()
+                    .to_lowercase()
+            });
+            rows.push(Device {
+                name: CStr::from_ptr(sys::ggml_backend_dev_name(d))
+                    .to_string_lossy()
+                    .into_owned(),
+                description: CStr::from_ptr(sys::ggml_backend_dev_description(d))
+                    .to_string_lossy()
+                    .into_owned(),
+                free: free as u64,
+                total: total as u64,
+                is_gpu: sys::ggml_backend_dev_type(d)
+                    == sys::ggml_backend_dev_type_GGML_BACKEND_DEVICE_TYPE_GPU,
+                pci_bus_id,
+                memory_error: None,
+            });
+        }
+    }
+    // The NVML fallback for the CUDA GPUs ggml couldn't read.
+    nvml_fallback(&mut rows);
+    rows
+}
+
+/// The plain PCI bus id of a device, without the `-v<N>` suffix ggml adds to
+/// make virtual devices' ids unique when `GGML_CUDA_DEVICES` emulates several
+/// virtual devices on one physical card. NVML knows the card by its plain id.
+fn physical_pci_id(pci: &str) -> &str {
+    match pci.rsplit_once('-') {
+        Some((base, suffix))
+            if !suffix.is_empty()
+                && suffix
+                    .strip_prefix('v')
+                    .unwrap_or(suffix)
+                    .bytes()
+                    .all(|c| c.is_ascii_digit()) =>
+        {
+            base
+        }
+        _ => pci,
+    }
+}
+
+/// How many of the enumerated devices share each physical card, by its plain
+/// PCI bus id: `GGML_CUDA_DEVICES` can expose several virtual devices on one
+/// physical GPU, and each reports that card's memory divided by the share
+/// count -- llama.cpp's convention, which the NVML fallback must match.
+fn share_counts(rows: &[Device]) -> BTreeMap<String, usize> {
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    for row in rows {
+        if let Some(pci) = &row.pci_bus_id {
+            *counts.entry(physical_pci_id(pci).to_string()).or_default() += 1;
+        }
+    }
+    counts
+}
+
+/// One device's memory, with the NVML fallback for a CUDA GPU whose ggml
+/// query failed: `cudaMemGetInfo` returns `0/0` when the CUDA context can't
+/// be created (a busy card), but the driver can report the card's memory
+/// without one (#4). `needed` says this device needs the fallback (a CUDA GPU
+/// ggml reported exactly `0/0`); `share` is how many enumerated devices share
+/// the physical card, so its memory is split between them, as llama.cpp
+/// splits it; `query` looks the physical memory up by the card's plain PCI
+/// bus id (in production, [`nvml::memory`]). Returns (free, total,
+/// memory_error).
+fn resolve_memory(
+    ggml: (u64, u64),
+    needed: bool,
+    share: usize,
+    pci_bus_id: Option<&str>,
+    query: impl FnOnce(&str) -> Result<(u64, u64), String>,
+) -> (u64, u64, Option<String>) {
+    if !needed {
+        return (ggml.0, ggml.1, None);
+    }
+    let Some(pci) = pci_bus_id else {
+        return (
+            0,
+            0,
+            Some("the GPU reports 0 free / 0 total bytes of memory and has no PCI bus id to look the card up with".into()),
+        );
+    };
+    match query(physical_pci_id(pci)) {
+        Ok((free, total)) if total > 0 => {
+            let share = share.max(1) as u64;
+            (free / share, total / share, None)
+        }
+        Ok(_) => (
+            0,
+            0,
+            Some(format!(
+                "the GPU reports 0/0 bytes of memory and NVML also reports 0 bytes total ({pci})"
+            )),
+        ),
+        Err(e) => (
+            0,
+            0,
+            Some(format!(
+                "the GPU reports 0/0 bytes of memory and NVML could not read it: {e}"
+            )),
+        ),
+    }
+}
+
+/// The NVML fallback, in place: every CUDA GPU ggml reported exactly `0/0`
+/// gets its memory from the driver instead (see [`resolve_memory`]); the
+/// others keep ggml's numbers.
+fn nvml_fallback(rows: &mut [Device]) {
+    let shares = share_counts(rows);
+    for row in rows.iter_mut() {
+        let needed = row.is_gpu && row.name.starts_with("CUDA") && row.free == 0 && row.total == 0;
+        let share = row
+            .pci_bus_id
+            .as_deref()
+            .map_or(1, |p| shares.get(physical_pci_id(p)).copied().unwrap_or(1));
+        let (free, total, memory_error) = resolve_memory(
+            (row.free, row.total),
+            needed,
+            share,
+            row.pci_bus_id.as_deref(),
+            nvml::memory,
+        );
+        row.free = free;
+        row.total = total;
+        row.memory_error = memory_error;
     }
 }
 
 /// Whether this build includes the CUDA backend.
 pub const CUDA: bool = cfg!(feature = "cuda");
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_memory;
+
+    #[test]
+    fn a_busy_gpu_gets_the_cards_memory_from_nvml() {
+        // ggml returned 0/0 (its cudaMemGetInfo failed); NVML reads the real
+        // capacity without a CUDA context.
+        let (free, total, error) = resolve_memory((0, 0), true, 1, Some("0000:02:00.0"), |_| {
+            Ok((400 << 20, 32 << 30))
+        });
+        assert_eq!((free, total), (400 << 20, 32 << 30));
+        assert_eq!(error, None);
+    }
+
+    #[test]
+    fn a_failed_fallback_says_why_instead_of_reporting_zero() {
+        let (free, total, error) = resolve_memory((0, 0), true, 1, Some("0000:02:00.0"), |_| {
+            Err("out of memory".into())
+        });
+        assert_eq!((free, total), (0, 0));
+        let error = error.expect("the double failure must say why");
+        assert!(error.contains("0/0"), "{error}");
+        assert!(error.contains("out of memory"), "{error}");
+        // No PCI bus id to look the card up with: also an error, not a 0/0.
+        let (_, _, error) = resolve_memory((0, 0), true, 1, None, |_| {
+            panic!("no query without an id to look up")
+        });
+        assert!(error.is_some());
+    }
+
+    #[test]
+    fn a_healthy_device_does_not_invoke_the_fallback() {
+        let (free, total, error) =
+            resolve_memory((20 << 30, 32 << 30), false, 1, Some("0000:02:00.0"), |_| {
+                panic!("a healthy device must not query NVML")
+            });
+        assert_eq!((free, total), (20 << 30, 32 << 30));
+        assert_eq!(error, None);
+    }
+
+    #[test]
+    fn virtual_devices_share_the_cards_memory() {
+        // GGML_CUDA_DEVICES put two virtual devices on one physical card: each
+        // gets half of it, as llama.cpp reports it, and the query uses the
+        // plain PCI bus id (ggml's -v suffix stripped).
+        let (free, total, error) =
+            resolve_memory((0, 0), true, 2, Some("0000:02:00.0-v0"), |pci| {
+                assert_eq!(pci, "0000:02:00.0");
+                Ok((400 << 20, 32 << 30))
+            });
+        assert_eq!((free, total), (200 << 20, 16 << 30));
+        assert_eq!(error, None);
+    }
+}
