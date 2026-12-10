@@ -239,6 +239,23 @@ pub fn dry_run(cfg: &Config) -> Result<DryRun, String> {
     Ok(DryRun { plan, measured })
 }
 
+/// Overlay the memory [`aie_llama::devices`] recovered onto llama.cpp's
+/// dry-run rows: the dry run calls `ggml_backend_dev_memory` directly, which
+/// bypasses the NVML fallback, so on the original failure its device rows read
+/// `0/0` even though the driver knows the card's memory (#4). Without this,
+/// the authoritative saved-intent check below would skip them.
+fn overlay_recovered(measured: &mut [Measured], devices: &[aie_llama::Device]) {
+    for row in measured.iter_mut() {
+        if row.kind == "device"
+            && row.total == 0
+            && let Some(d) = devices.iter().find(|d| d.name == row.name)
+        {
+            row.total = d.total;
+            row.free = d.free;
+        }
+    }
+}
+
 /// Load the model and check its placement. Blocking; run before serving.
 fn load(cfg: &Config) -> Result<Loaded, String> {
     let gguf = aie_gguf::Gguf::open(&cfg.model).map_err(|e| e.to_string())?;
@@ -256,7 +273,8 @@ fn load(cfg: &Config) -> Result<Loaded, String> {
 
     // Pin the host side to one socket before llama.cpp allocates or starts
     // threads: next to the GPU holding the layers, unless chosen.
-    let gpu_nodes: Vec<u32> = aie_llama::devices()
+    let devices = aie_llama::devices();
+    let gpu_nodes: Vec<u32> = devices
         .iter()
         .filter(|d| d.is_gpu)
         .map(|d| {
@@ -276,7 +294,7 @@ fn load(cfg: &Config) -> Result<Loaded, String> {
     // Driver features are used when they're there (spikes/memory): CUDA
     // registration only with a CUDA build and a GPU to copy to.
     let mut pin = cfg.pin.clone();
-    pin.cuda_register &= aie_llama::CUDA && aie_llama::devices().iter().any(|d| d.is_gpu);
+    pin.cuda_register &= aie_llama::CUDA && devices.iter().any(|d| d.is_gpu);
     // The RAM tier binds strictly to the node. On one socket there's nothing
     // to bind to, so it stays as it always was.
     if topo.multi() {
@@ -284,8 +302,13 @@ fn load(cfg: &Config) -> Result<Loaded, String> {
     }
     let opts = LoadOptions { settings, pin };
     // llama.cpp's own dry run: the authoritative check before allocating.
-    let measured =
+    let mut measured =
         aie_llama::fit::measure(&cfg.model, &opts, &context).map_err(|e| e.to_string())?;
+    // The dry run calls ggml_backend_dev_memory directly, bypassing the NVML
+    // fallback in aie_llama::devices(): overlay the recovered memory so the
+    // check below sees real numbers instead of the 0/0 of the original
+    // failure (#4).
+    overlay_recovered(&mut measured, &devices);
     if matches!(cfg.placement, Placement::Intent { .. }) {
         let short: Vec<String> = measured
             .iter()
@@ -595,4 +618,40 @@ pub async fn connect(
         }))
         .await?;
     Ok(pb::worker_client::WorkerClient::new(channel))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Measured, overlay_recovered};
+
+    #[test]
+    fn a_zero_total_dry_run_row_gets_the_recovered_capacity() {
+        // llama.cpp's dry run calls ggml_backend_dev_memory directly, bypassing
+        // the NVML fallback in aie_llama::devices(): on the original failure
+        // its CUDA0 row reads 0/0 even though the driver knows the card's
+        // memory (#4). The overlay gives the authoritative saved-intent check
+        // real numbers to compare against.
+        let devices = [aie_llama::Device {
+            name: "CUDA0".into(),
+            description: String::new(),
+            free: 4 << 30,
+            total: 8 << 30,
+            is_gpu: true,
+            pci_bus_id: None,
+            memory_error: None,
+        }];
+        let mut measured = vec![Measured {
+            name: "CUDA0".into(),
+            kind: "device".into(),
+            total: 0,
+            free: 0,
+            model: 12 << 30,
+            context: 0,
+            compute: 0,
+        }];
+        overlay_recovered(&mut measured, &devices);
+        assert_eq!((measured[0].total, measured[0].free), (8 << 30, 4 << 30));
+        // The check that follows now compares need against real free memory.
+        assert!(measured[0].need() > measured[0].free);
+    }
 }

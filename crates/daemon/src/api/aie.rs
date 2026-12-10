@@ -383,10 +383,11 @@ async fn prepare(st: &State, edits: Vec<Edit>) -> Vec<Prepared> {
     futures_util::future::join_all(edits.into_iter().map(one)).await
 }
 
-/// The GPU devices a placement check competes for, from a probe. A device
-/// whose memory couldn't be measured fails the check closed here, naming it
-/// and why, rather than being read as a zero-capacity card (#4).
-fn gpu_devices(probe: &Value) -> Result<Vec<crate::apply::Device>, ApiError> {
+/// The GPU devices a placement check competes for, from a probe, and the GPUs
+/// whose memory couldn't be measured (name, why): a `0/0` is a failed query,
+/// not a measurement (#4). A placement is only refused when it actually uses
+/// an unmeasurable GPU; placements that don't proceed on their own numbers.
+fn gpu_devices(probe: &Value) -> (Vec<crate::apply::Device>, Vec<(String, String)>) {
     let mut devices = Vec::new();
     let mut unavailable = Vec::new();
     for d in probe["devices"]
@@ -396,7 +397,10 @@ fn gpu_devices(probe: &Value) -> Result<Vec<crate::apply::Device>, ApiError> {
         .filter(|d| d["gpu"].as_bool() == Some(true))
     {
         match d["error"].as_str() {
-            Some(e) => unavailable.push(format!("{}: {e}", d["name"].as_str().unwrap_or_default())),
+            Some(e) => unavailable.push((
+                d["name"].as_str().unwrap_or_default().to_string(),
+                e.to_string(),
+            )),
             None => devices.push(crate::apply::Device {
                 name: d["name"].as_str().unwrap_or_default().to_string(),
                 total: d["total"].as_u64().unwrap_or(0),
@@ -404,13 +408,27 @@ fn gpu_devices(probe: &Value) -> Result<Vec<crate::apply::Device>, ApiError> {
             }),
         }
     }
-    if !unavailable.is_empty() {
-        return Err(ApiError::bad_request(format!(
-            "a GPU's memory couldn't be measured, so placements can't be checked: {}",
-            unavailable.join("; ")
-        )));
-    }
-    Ok(devices)
+    (devices, unavailable)
+}
+
+/// The unmeasurable GPUs the placements actually involve: an edit's need or a
+/// model being replaced holds something on it. A GPU no placement uses doesn't
+/// hold its placement back (#4).
+fn involved_errors(
+    unavailable: &[(String, String)],
+    edits: &[(String, Result<crate::apply::Usage, String>)],
+    loaded: &[(String, crate::apply::Usage)],
+) -> Vec<String> {
+    unavailable
+        .iter()
+        .filter(|(name, _)| {
+            edits
+                .iter()
+                .any(|(_, r)| r.as_ref().is_ok_and(|u| u.contains_key(name)))
+                || loaded.iter().any(|(_, u)| u.contains_key(name))
+        })
+        .map(|(name, why)| format!("{name}: {why}"))
+        .collect()
 }
 
 async fn check_prepared(
@@ -418,7 +436,7 @@ async fn check_prepared(
     prepared: &[Prepared],
 ) -> Result<crate::apply::Check, ApiError> {
     let probe = probe(&st.0.cfg.worker_exe).await?;
-    let mut devices: Vec<crate::apply::Device> = gpu_devices(&probe)?;
+    let (mut devices, unavailable) = gpu_devices(&probe);
     devices.push(crate::apply::Device {
         name: crate::apply::RAM.into(),
         total: probe["ram"]["total"].as_u64().unwrap_or(0),
@@ -432,6 +450,15 @@ async fn check_prepared(
         .iter()
         .filter_map(|p| Some((p.name.clone(), p.loaded.clone()?)))
         .collect();
+    // A GPU whose memory couldn't be measured refuses only the placements that
+    // actually use it; unrelated ones proceed on their own numbers (#4).
+    let involved = involved_errors(&unavailable, &edits, &loaded);
+    if !involved.is_empty() {
+        return Err(ApiError::bad_request(format!(
+            "a GPU's memory couldn't be measured, so placements using it can't be checked: {}",
+            involved.join("; ")
+        )));
+    }
     Ok(crate::apply::check(&devices, &edits, &loaded))
 }
 
@@ -636,28 +663,53 @@ mod tests {
     }
 
     #[test]
-    fn an_unqueryable_gpu_fails_the_check_instead_of_reading_as_zero_capacity() {
+    fn an_unqueryable_gpu_is_reported_separately_from_the_healthy_ones() {
         // json! doesn't evaluate shift expressions in value position: bind them.
         let (total, free) = (32 << 30, 20 << 30);
         let probe = json!({ "devices": [
             { "name": "CUDA0", "total": 0, "free": 0, "gpu": true, "error": "out of memory" },
             { "name": "CUDA1", "total": total, "free": free, "gpu": true },
         ]});
-        let err = gpu_devices(&probe).unwrap_err();
-        assert_eq!(err.0, 400);
-        assert!(
-            err.1.contains("CUDA0") && err.1.contains("out of memory"),
-            "{}",
-            err.1
-        );
-        // A healthy probe keeps its numbers.
-        let ok = json!({ "devices": [
-            { "name": "CUDA0", "total": total, "free": free, "gpu": true, "error": null },
-        ]});
-        let devices = gpu_devices(&ok).unwrap();
+        let (devices, unavailable) = gpu_devices(&probe);
+        // A healthy GPU keeps its numbers...
         assert_eq!(
             (devices[0].name.as_str(), devices[0].total, devices[0].free),
-            ("CUDA0", total, free)
+            ("CUDA1", total, free)
+        );
+        // ...and the unqueryable one is reported with its reason, not as 0/0.
+        assert_eq!(
+            unavailable,
+            vec![("CUDA0".to_string(), "out of memory".to_string())]
+        );
+    }
+
+    #[test]
+    fn only_placements_that_use_an_unqueryable_gpu_are_refused() {
+        let unavailable = vec![("CUDA0".to_string(), "out of memory".to_string())];
+        let usage = |names: &[&str]| {
+            names
+                .iter()
+                .enumerate()
+                .map(|(i, n)| (n.to_string(), (1 << 30) * (i as u64 + 1)))
+                .collect::<crate::apply::Usage>()
+        };
+        // A RAM-only edit proceeds despite the unreadable GPU...
+        assert!(
+            involved_errors(&unavailable, &[("a".into(), Ok(usage(&["RAM"])))], &[]).is_empty()
+        );
+        // ...so does an edit using only other, healthy GPUs...
+        assert!(
+            involved_errors(&unavailable, &[("a".into(), Ok(usage(&["CUDA1"])))], &[]).is_empty()
+        );
+        // ...but an edit that needs the unreadable GPU is refused, naming it
+        // and why, and so is one replacing a model loaded on it.
+        assert_eq!(
+            involved_errors(&unavailable, &[("a".into(), Ok(usage(&["CUDA0"])))], &[]),
+            vec!["CUDA0: out of memory".to_string()]
+        );
+        assert_eq!(
+            involved_errors(&unavailable, &[], &[("a".into(), usage(&["CUDA0"]))]),
+            vec!["CUDA0: out of memory".to_string()]
         );
     }
 

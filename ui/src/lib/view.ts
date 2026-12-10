@@ -353,7 +353,9 @@ export function buildView(input: ViewInput): View {
     .reduce((s, b) => s + b.total, 0)
   const summary = [
     `${socks.length} socket${socks.length === 1 ? '' : 's'}`,
-    gpuTotal.length ? `${gpuTotal.length} GPU${gpuTotal.length === 1 ? '' : 's'} (${binCapacity(gpuTotal.reduce((s, b) => s + b.total, 0))})` : 'no GPUs',
+    // A GPU whose memory couldn't be queried contributes no capacity to the
+    // summary (#4); the machine view says why on its box.
+    gpuTotal.length ? `${gpuTotal.length} GPU${gpuTotal.length === 1 ? '' : 's'} (${binCapacity(gpuTotal.filter((b) => !b.error).reduce((s, b) => s + b.total, 0))})` : 'no GPUs',
     `${binCapacity(ramTotal)} RAM`,
     diskText,
   ]

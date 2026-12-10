@@ -218,33 +218,68 @@ fn physical_pci_id(pci: &str) -> &str {
     }
 }
 
-/// How many of the enumerated devices share each physical card, by its plain
-/// PCI bus id: `GGML_CUDA_DEVICES` can expose several virtual devices on one
-/// physical GPU, and each reports that card's memory divided by the share
-/// count -- llama.cpp's convention, which the NVML fallback must match.
-fn share_counts(rows: &[Device]) -> BTreeMap<String, usize> {
-    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+/// How the NVML fallback treats a device whose ggml memory query failed and
+/// that shares its card's PCI bus id with other devices (#4).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Card {
+    /// The devices sharing the card are llama.cpp's `GGML_CUDA_DEVICES`
+    /// virtual devices -- ggml makes their PCI ids unique with a `-v<N>`
+    /// suffix -- so the card's memory is split between them equally, as
+    /// ggml splits it.
+    Split(usize),
+    /// The devices sharing the card's plain PCI bus id aren't ggml's virtual
+    /// devices: they're MIG instances, which can have different capacities,
+    /// and NVML can't tell them apart by bus id, so the fallback declines
+    /// rather than invent per-instance numbers.
+    Decline,
+}
+
+/// How each enumerated device is treated by the NVML fallback, by its PCI bus
+/// id: ggml's `-v<N>` suffix marks the `GGML_CUDA_DEVICES` virtual devices
+/// that share a card and split its memory; devices sharing a plain id aren't
+/// attributable by bus id (MIG instances can have different capacities), so
+/// the fallback declines for them.
+fn fallback_kinds(rows: &[Device]) -> Vec<Card> {
+    let mut suffixed: BTreeMap<String, usize> = BTreeMap::new();
+    let mut plain: BTreeMap<String, usize> = BTreeMap::new();
     for row in rows {
-        if let Some(pci) = &row.pci_bus_id {
-            *counts.entry(physical_pci_id(pci).to_string()).or_default() += 1;
+        if let Some(pci) = row.pci_bus_id.as_deref() {
+            if physical_pci_id(pci) != pci {
+                *suffixed
+                    .entry(physical_pci_id(pci).to_string())
+                    .or_default() += 1;
+            } else {
+                *plain.entry(pci.to_string()).or_default() += 1;
+            }
         }
     }
-    counts
+    rows.iter()
+        .map(|row| match row.pci_bus_id.as_deref() {
+            Some(pci) if physical_pci_id(pci) != pci => {
+                Card::Split(suffixed.get(physical_pci_id(pci)).copied().unwrap_or(1))
+            }
+            Some(pci) => {
+                let n = plain.get(pci).copied().unwrap_or(1);
+                if n > 1 { Card::Decline } else { Card::Split(1) }
+            }
+            None => Card::Split(1),
+        })
+        .collect()
 }
 
 /// One device's memory, with the NVML fallback for a CUDA GPU whose ggml
 /// query failed: `cudaMemGetInfo` returns `0/0` when the CUDA context can't
 /// be created (a busy card), but the driver can report the card's memory
 /// without one (#4). `needed` says this device needs the fallback (a CUDA GPU
-/// ggml reported exactly `0/0`); `share` is how many enumerated devices share
-/// the physical card, so its memory is split between them, as llama.cpp
-/// splits it; `query` looks the physical memory up by the card's plain PCI
+/// ggml reported exactly `0/0`); `card` says how the devices sharing the
+/// card's PCI bus id are treated (split between ggml's virtual devices, or
+/// declined); `query` looks the physical memory up by the card's plain PCI
 /// bus id (in production, [`nvml::memory`]). Returns (free, total,
 /// memory_error).
 fn resolve_memory(
     ggml: (u64, u64),
     needed: bool,
-    share: usize,
+    card: Card,
     pci_bus_id: Option<&str>,
     query: impl FnOnce(&str) -> Result<(u64, u64), String>,
 ) -> (u64, u64, Option<String>) {
@@ -258,25 +293,34 @@ fn resolve_memory(
             Some("the GPU reports 0 free / 0 total bytes of memory and has no PCI bus id to look the card up with".into()),
         );
     };
-    match query(physical_pci_id(pci)) {
-        Ok((free, total)) if total > 0 => {
-            let share = share.max(1) as u64;
-            (free / share, total / share, None)
-        }
-        Ok(_) => (
+    match card {
+        Card::Decline => (
             0,
             0,
             Some(format!(
-                "the GPU reports 0/0 bytes of memory and NVML also reports 0 bytes total ({pci})"
+                "the GPU reports 0/0 bytes of memory and shares its PCI bus id ({pci}) with other devices NVML can't tell apart (MIG instances can have different capacities), so its memory can't be attributed to it"
             )),
         ),
-        Err(e) => (
-            0,
-            0,
-            Some(format!(
-                "the GPU reports 0/0 bytes of memory and NVML could not read it: {e}"
-            )),
-        ),
+        Card::Split(share) => match query(physical_pci_id(pci)) {
+            Ok((free, total)) if total > 0 => {
+                let share = share.max(1) as u64;
+                (free / share, total / share, None)
+            }
+            Ok(_) => (
+                0,
+                0,
+                Some(format!(
+                    "the GPU reports 0/0 bytes of memory and NVML also reports 0 bytes total ({pci})"
+                )),
+            ),
+            Err(e) => (
+                0,
+                0,
+                Some(format!(
+                    "the GPU reports 0/0 bytes of memory and NVML could not read it: {e}"
+                )),
+            ),
+        },
     }
 }
 
@@ -284,17 +328,13 @@ fn resolve_memory(
 /// gets its memory from the driver instead (see [`resolve_memory`]); the
 /// others keep ggml's numbers.
 fn nvml_fallback(rows: &mut [Device]) {
-    let shares = share_counts(rows);
-    for row in rows.iter_mut() {
+    let cards = fallback_kinds(rows);
+    for (row, card) in rows.iter_mut().zip(cards) {
         let needed = row.is_gpu && row.name.starts_with("CUDA") && row.free == 0 && row.total == 0;
-        let share = row
-            .pci_bus_id
-            .as_deref()
-            .map_or(1, |p| shares.get(physical_pci_id(p)).copied().unwrap_or(1));
         let (free, total, memory_error) = resolve_memory(
             (row.free, row.total),
             needed,
-            share,
+            card,
             row.pci_bus_id.as_deref(),
             nvml::memory,
         );
@@ -309,30 +349,44 @@ pub const CUDA: bool = cfg!(feature = "cuda");
 
 #[cfg(test)]
 mod tests {
-    use super::resolve_memory;
+    use super::{Card, Device, fallback_kinds, resolve_memory};
+
+    fn row(name: &str, pci: Option<&str>) -> Device {
+        Device {
+            name: name.into(),
+            description: String::new(),
+            free: 0,
+            total: 0,
+            is_gpu: true,
+            pci_bus_id: pci.map(Into::into),
+            memory_error: None,
+        }
+    }
 
     #[test]
     fn a_busy_gpu_gets_the_cards_memory_from_nvml() {
         // ggml returned 0/0 (its cudaMemGetInfo failed); NVML reads the real
         // capacity without a CUDA context.
-        let (free, total, error) = resolve_memory((0, 0), true, 1, Some("0000:02:00.0"), |_| {
-            Ok((400 << 20, 32 << 30))
-        });
+        let (free, total, error) =
+            resolve_memory((0, 0), true, Card::Split(1), Some("0000:02:00.0"), |_| {
+                Ok((400 << 20, 32 << 30))
+            });
         assert_eq!((free, total), (400 << 20, 32 << 30));
         assert_eq!(error, None);
     }
 
     #[test]
     fn a_failed_fallback_says_why_instead_of_reporting_zero() {
-        let (free, total, error) = resolve_memory((0, 0), true, 1, Some("0000:02:00.0"), |_| {
-            Err("out of memory".into())
-        });
+        let (free, total, error) =
+            resolve_memory((0, 0), true, Card::Split(1), Some("0000:02:00.0"), |_| {
+                Err("out of memory".into())
+            });
         assert_eq!((free, total), (0, 0));
         let error = error.expect("the double failure must say why");
         assert!(error.contains("0/0"), "{error}");
         assert!(error.contains("out of memory"), "{error}");
         // No PCI bus id to look the card up with: also an error, not a 0/0.
-        let (_, _, error) = resolve_memory((0, 0), true, 1, None, |_| {
+        let (_, _, error) = resolve_memory((0, 0), true, Card::Split(1), None, |_| {
             panic!("no query without an id to look up")
         });
         assert!(error.is_some());
@@ -340,10 +394,13 @@ mod tests {
 
     #[test]
     fn a_healthy_device_does_not_invoke_the_fallback() {
-        let (free, total, error) =
-            resolve_memory((20 << 30, 32 << 30), false, 1, Some("0000:02:00.0"), |_| {
-                panic!("a healthy device must not query NVML")
-            });
+        let (free, total, error) = resolve_memory(
+            (20 << 30, 32 << 30),
+            false,
+            Card::Split(1),
+            Some("0000:02:00.0"),
+            |_| panic!("a healthy device must not query NVML"),
+        );
         assert_eq!((free, total), (20 << 30, 32 << 30));
         assert_eq!(error, None);
     }
@@ -353,12 +410,48 @@ mod tests {
         // GGML_CUDA_DEVICES put two virtual devices on one physical card: each
         // gets half of it, as llama.cpp reports it, and the query uses the
         // plain PCI bus id (ggml's -v suffix stripped).
-        let (free, total, error) =
-            resolve_memory((0, 0), true, 2, Some("0000:02:00.0-v0"), |pci| {
+        let (free, total, error) = resolve_memory(
+            (0, 0),
+            true,
+            Card::Split(2),
+            Some("0000:02:00.0-v0"),
+            |pci| {
                 assert_eq!(pci, "0000:02:00.0");
                 Ok((400 << 20, 32 << 30))
-            });
+            },
+        );
         assert_eq!((free, total), (200 << 20, 16 << 30));
         assert_eq!(error, None);
+    }
+
+    #[test]
+    fn migr_instances_sharing_a_pci_id_decline_the_fallback() {
+        // MIG instances share their card's plain PCI bus id and can have
+        // different capacities, so the fallback must not invent per-instance
+        // numbers by splitting the card's memory equally (#4). ggml's
+        // `-v<N>` suffix marks the `GGML_CUDA_DEVICES` virtual devices, which
+        // do split it.
+        let migr = [
+            row("CUDA0", Some("0000:02:00.0")),
+            row("CUDA1", Some("0000:02:00.0")),
+        ];
+        assert_eq!(fallback_kinds(&migr), vec![Card::Decline, Card::Decline]);
+        let (free, total, error) =
+            resolve_memory((0, 0), true, Card::Decline, Some("0000:02:00.0"), |pci| {
+                panic!("a declined fallback must not query NVML (tried {pci})")
+            });
+        assert_eq!((free, total), (0, 0));
+        let error = error.expect("the declined fallback must say why");
+        assert!(error.contains("MIG"), "{error}");
+
+        // The same rows with ggml's virtual-device suffix split the card.
+        let virt = [
+            row("CUDA0", Some("0000:02:00.0-v0")),
+            row("CUDA1", Some("0000:02:00.0-v1")),
+        ];
+        assert_eq!(fallback_kinds(&virt), vec![Card::Split(2), Card::Split(2)]);
+        // One device per plain id: queried, not declined.
+        let one = [row("CUDA0", Some("0000:02:00.0"))];
+        assert_eq!(fallback_kinds(&one), vec![Card::Split(1)]);
     }
 }

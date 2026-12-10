@@ -50,7 +50,9 @@
   // couldn't be queried says so instead of its placeholder 0/0 (#4).
   const used = (b: HwBox) => projected[b.key] ?? Math.max(b.deviceUsed ?? 0, ours(b))
   const headText = (b: HwBox) => (b.error ? 'memory unavailable' : b.kind === 'ram' ? pair(ours(b), b.total) : pair(used(b), b.total))
-  // linear usage bar: our pieces in model colours, then whatever else the device reports used
+  // linear usage bar: our pieces in model colours, then whatever else the device reports used.
+  // An errored device draws no bar: its total is not a measurement, so a chip
+  // on it would otherwise fill the whole bar over a one-byte denominator (#4).
   function segs(b: HwBox) {
     const T = Math.max(b.total, 1)
     const out = chipsOf(b).map((c) => ({ w: (100 * c.bytes) / T, color: byName[c.model]?.color ?? '#888', kind: c.kind }))
@@ -116,7 +118,7 @@
                 {:else}
                   {#if b.kind === 'ram'}
                     <RamBar mem={memBox(b.node)} total={b.total} node={b.node ?? 0} models={view.models} exact={view.ram} />
-                  {:else if s}
+                  {:else if s && !b.error}
                     <div class="bar">
                       {#each s.out as x, i (i)}<span class={x.kind} style="width: {x.w}%; background: {x.color}"></span>{/each}
                       {#if s.other > 0}<span style="width: {s.other}%; background: var(--seg-other, #7d8597)" title="used by other processes"></span>{/if}
