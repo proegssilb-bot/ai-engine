@@ -197,6 +197,27 @@ fn human(b: u64) -> String {
     }
 }
 
+/// What to write to stderr for one download progress event; `None` means write nothing.
+/// On a terminal, every event redraws one line in place with a leading `\r`. When
+/// stderr is redirected, intermediate updates would pile up as garbage in pipes,
+/// files and CI logs, so they are dropped: only a file's completion
+/// (`completed == total`) is emitted, as one line ending in `\n` and no `\r`.
+fn progress_text(status: &str, total: u64, completed: u64, tty: bool) -> Option<String> {
+    if !tty && completed < total {
+        return None;
+    }
+    let text = format!(
+        "{status}: {:>5.1}% of {}",
+        100.0 * completed as f64 / total.max(1) as f64,
+        human(total)
+    );
+    Some(if tty {
+        format!("\r{text}   ")
+    } else {
+        format!("{text}\n")
+    })
+}
+
 async fn pull(host: &str, model: &str, store: Option<String>) -> Result<(), String> {
     let mut resp = reqwest::Client::new()
         .post(url(host, "/api/pull"))
@@ -204,8 +225,9 @@ async fn pull(host: &str, model: &str, store: Option<String>) -> Result<(), Stri
         .send()
         .await
         .map_err(|e| format!("can't reach the daemon at {host} ({e})"))?;
+    let tty = std::io::stderr().is_terminal();
     let mut buf = Vec::new();
-    let mut last = String::new();
+    let mut last = false; // an in-place redraw is pending (terminal mode only)
     while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
         buf.extend_from_slice(&chunk);
         while let Some(i) = buf.iter().position(|&b| b == b'\n') {
@@ -214,7 +236,9 @@ async fn pull(host: &str, model: &str, store: Option<String>) -> Result<(), Stri
                 continue;
             };
             if let Some(e) = v.get("error") {
-                eprintln!();
+                if last {
+                    eprintln!();
+                }
                 return Err(e.as_str().unwrap_or("pull failed").to_string());
             }
             let status = v["status"].as_str().unwrap_or("");
@@ -223,17 +247,15 @@ async fn pull(host: &str, model: &str, store: Option<String>) -> Result<(), Stri
                 v.get("completed").and_then(|x| x.as_u64()),
             ) {
                 (Some(t), Some(c)) => {
-                    eprint!(
-                        "\r{status}: {:>5.1}% of {}   ",
-                        100.0 * c as f64 / t.max(1) as f64,
-                        human(t)
-                    );
-                    last = status.to_string();
+                    if let Some(text) = progress_text(status, t, c, tty) {
+                        eprint!("{text}");
+                        last = tty;
+                    }
                 }
                 _ => {
-                    if !last.is_empty() {
+                    if last {
                         eprintln!();
-                        last.clear();
+                        last = false;
                     }
                     eprintln!("{status}");
                 }
@@ -571,5 +593,28 @@ mod tests {
         assert_eq!(stats_line(&done, false), "20 tokens, 40.0 tok/s");
         assert!(stats_line(&done, true).starts_with("\x1b[2m"));
         assert_eq!(stats_line(&json!({ "eval_count": 3 }), false), "3 tokens");
+    }
+
+    #[test]
+    fn progress_text_is_line_oriented_when_redirected() {
+        // Intermediate progress produces no output at all.
+        assert_eq!(progress_text("downloading", 100, 50, false), None);
+        // Completion is one newline-terminated 100% update, with no carriage return.
+        let done = progress_text("downloading", 200, 200, false).unwrap();
+        assert!(done.contains("100.0%"), "{done:?}");
+        assert!(done.ends_with('\n'), "{done:?}");
+        assert!(!done.contains('\r'), "{done:?}");
+    }
+
+    #[test]
+    fn progress_text_redraws_in_place_on_a_terminal() {
+        let t = progress_text("downloading", 200, 100, true).unwrap();
+        assert!(t.starts_with('\r'), "{t:?}");
+        assert!(t.contains("50.0%"), "{t:?}");
+        assert!(!t.contains('\n'), "{t:?}");
+        // The last update still redraws the whole line.
+        let done = progress_text("downloading", 200, 200, true).unwrap();
+        assert!(done.starts_with('\r'), "{done:?}");
+        assert!(done.contains("100.0%"), "{done:?}");
     }
 }
