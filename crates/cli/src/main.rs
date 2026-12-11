@@ -205,7 +205,7 @@ async fn pull(host: &str, model: &str, store: Option<String>) -> Result<(), Stri
         .await
         .map_err(|e| format!("can't reach the daemon at {host} ({e})"))?;
     let mut buf = Vec::new();
-    let mut last = String::new();
+    let mut progress = PullProgress::new(std::io::stderr().is_terminal());
     while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
         buf.extend_from_slice(&chunk);
         while let Some(i) = buf.iter().position(|&b| b == b'\n') {
@@ -214,33 +214,83 @@ async fn pull(host: &str, model: &str, store: Option<String>) -> Result<(), Stri
                 continue;
             };
             if let Some(e) = v.get("error") {
-                eprintln!();
+                eprint!("{}", progress.finish());
                 return Err(e.as_str().unwrap_or("pull failed").to_string());
             }
             let status = v["status"].as_str().unwrap_or("");
-            match (
-                v.get("total").and_then(|x| x.as_u64()),
-                v.get("completed").and_then(|x| x.as_u64()),
-            ) {
-                (Some(t), Some(c)) => {
-                    eprint!(
-                        "\r{status}: {:>5.1}% of {}   ",
-                        100.0 * c as f64 / t.max(1) as f64,
-                        human(t)
-                    );
-                    last = status.to_string();
-                }
-                _ => {
-                    if !last.is_empty() {
-                        eprintln!();
-                        last.clear();
-                    }
-                    eprintln!("{status}");
-                }
-            }
+            let counts = v
+                .get("total")
+                .and_then(|x| x.as_u64())
+                .zip(v.get("completed").and_then(|x| x.as_u64()));
+            eprint!("{}", progress.update(status, counts));
         }
     }
+    eprint!("{}", progress.finish());
     Ok(())
+}
+
+/// Renders `/api/pull`'s progress for stderr. On a terminal, one line redrawn
+/// in place with `\r`. Anywhere else (a pipe, a file, journald) `\r` would
+/// pile hundreds of fragments onto one line, so each status gets its own
+/// lines instead: one per 10% step it crosses, plus the final 100%.
+struct PullProgress {
+    tty: bool,
+    /// The status of the progress being shown, empty when none is.
+    status: String,
+    /// Non-terminal output: the last 10% step printed for `status`.
+    step: Option<u64>,
+}
+
+impl PullProgress {
+    fn new(tty: bool) -> Self {
+        PullProgress {
+            tty,
+            status: String::new(),
+            step: None,
+        }
+    }
+
+    /// What to print for one update; `counts` is `(total, completed)` bytes.
+    fn update(&mut self, status: &str, counts: Option<(u64, u64)>) -> String {
+        let Some((total, completed)) = counts else {
+            // A plain status line ends any progress line in front of it.
+            let mut out = self.finish();
+            out.push_str(status);
+            out.push('\n');
+            return out;
+        };
+        let pct = 100.0 * completed as f64 / total.max(1) as f64;
+        let text = format!("{status}: {pct:>5.1}% of {}", human(total));
+        if self.tty {
+            self.status = status.to_string();
+            return format!("\r{text}   ");
+        }
+        let mut out = String::new();
+        if self.status != status {
+            out.push_str(&self.finish());
+            self.status = status.to_string();
+        }
+        // Whole 10% steps reached; completed == total is always shown.
+        let step = (completed.min(total) * 10).checked_div(total).unwrap_or(10);
+        if self.step.is_none_or(|s| step > s) {
+            self.step = Some(step);
+            out.push_str(&text);
+            out.push('\n');
+        }
+        out
+    }
+
+    /// Ends the progress being shown, if any: a newline on a terminal.
+    fn finish(&mut self) -> String {
+        let was_showing = !self.status.is_empty();
+        self.status.clear();
+        self.step = None;
+        if self.tty && was_showing {
+            "\n".into()
+        } else {
+            String::new()
+        }
+    }
 }
 
 /// One streamed reply from /api/chat (ollama's NDJSON): the text goes to
@@ -564,6 +614,54 @@ fn urlencode(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pull_progress_off_a_terminal_prints_a_line_per_ten_percent() {
+        let mut p = PullProgress::new(false);
+        let mut out = String::new();
+        out += &p.update("pulling manifest", None);
+        // 1000 updates, as a large download produces.
+        for c in 0..=1000u64 {
+            out += &p.update("downloading x", Some((1000, c)));
+        }
+        out += &p.update("verifying", None);
+        out += &p.finish();
+        assert!(!out.contains('\r'), "{out}");
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines.len(), 1 + 11 + 1, "{out}");
+        assert_eq!(lines[1], "downloading x:   0.0% of 0 MiB");
+        assert_eq!(lines[11], "downloading x: 100.0% of 0 MiB");
+        assert_eq!(lines[12], "verifying");
+    }
+
+    #[test]
+    fn pull_progress_restarts_its_steps_for_each_file() {
+        let mut p = PullProgress::new(false);
+        let mut out = String::new();
+        for name in ["a", "b"] {
+            for c in [0, 50, 100] {
+                out += &p.update(name, Some((100, c)));
+            }
+        }
+        assert_eq!(out.lines().count(), 6, "{out}");
+    }
+
+    #[test]
+    fn pull_progress_on_a_terminal_redraws_one_line() {
+        let mut p = PullProgress::new(true);
+        let a = p.update("downloading x", Some((100, 10)));
+        let b = p.update("downloading x", Some((100, 11)));
+        assert!(a.starts_with('\r') && b.starts_with('\r'));
+        assert_eq!(p.update("done", None), "\ndone\n");
+        assert_eq!(p.finish(), "");
+    }
+
+    #[test]
+    fn pull_progress_handles_an_empty_file() {
+        let mut p = PullProgress::new(false);
+        assert_eq!(p.update("x", Some((0, 0))), "x:   0.0% of 0 MiB\n");
+        assert_eq!(p.update("x", Some((0, 0))), "");
+    }
 
     #[test]
     fn stats_line_counts_tokens_per_second() {
