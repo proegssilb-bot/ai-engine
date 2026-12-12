@@ -500,8 +500,13 @@ impl Worker for Service {
         let (tx, rx) = mpsc::channel(64);
         let loaded = self.0.clone();
         tokio::spawn(async move {
-            // One request at a time: wait for the context.
-            let mut ctx = loaded.ctx.clone().lock_owned().await;
+            // One request at a time: wait for the context. tokio's mutex is
+            // fair, so waiting requests run in the order they arrived (#19).
+            // One whose client hangs up while waiting leaves the queue.
+            let mut ctx = tokio::select! {
+                ctx = loaded.ctx.clone().lock_owned() => ctx,
+                _ = tx.closed() => return,
+            };
             let tx2 = tx.clone();
             let loaded2 = loaded.clone();
             let result = tokio::task::spawn_blocking(move || {
