@@ -16,6 +16,11 @@ use std::fmt;
 /// Architectures whose anatomy has been checked against real files.
 pub const SUPPORTED_ARCHITECTURES: &[&str] = &["qwen3", "qwen3moe"];
 
+/// More layers than any real model has (the largest have a few hundred);
+/// a larger `block_count` is corrupt metadata, refused before anything is
+/// sized by it.
+pub const MAX_LAYERS: u64 = 4096;
+
 /// A placeable part of a model.
 #[derive(
     Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
@@ -127,26 +132,11 @@ pub struct Part {
 pub struct KvShape {
     /// Layers with a KV cache.
     pub layers: u32,
-    /// KV heads of those layers (the largest, if they differ).
+    /// KV heads of those layers (the largest, if they differ; the sizes
+    /// come from [`Anatomy::kv_bytes`], which uses each layer's own count).
     pub kv_heads: u32,
     pub key_len: u32,
     pub value_len: u32,
-}
-
-impl KvShape {
-    /// Bytes of KV cache per token of context, for a cache element type of
-    /// `elem_bytes` (2 for f16, the default).
-    pub fn bytes_per_token(&self, elem_bytes: u64) -> u64 {
-        u64::from(self.layers)
-            * u64::from(self.kv_heads)
-            * u64::from(self.key_len + self.value_len)
-            * elem_bytes
-    }
-
-    /// Bytes of KV cache for a context of `n_ctx` tokens.
-    pub fn bytes(&self, n_ctx: u64, elem_bytes: u64) -> u64 {
-        self.bytes_per_token(elem_bytes) * n_ctx
-    }
 }
 
 /// The recurrent (SSM / linear-attention / short-convolution) state of a
@@ -172,6 +162,8 @@ pub struct MoeShape {
 pub enum Error {
     NoArchitecture,
     MissingKey(String),
+    /// Metadata that can't describe a real model.
+    BadMetadata(String),
     /// A tensor names a layer at or beyond `block_count`.
     LayerOutOfRange {
         tensor: String,
@@ -185,6 +177,7 @@ impl fmt::Display for Error {
         match self {
             Error::NoArchitecture => write!(f, "general.architecture is missing"),
             Error::MissingKey(k) => write!(f, "metadata key {k} is missing"),
+            Error::BadMetadata(m) => write!(f, "{m}"),
             Error::LayerOutOfRange {
                 tensor,
                 layer,
@@ -224,9 +217,14 @@ impl Anatomy {
     pub fn from_gguf(g: &Gguf) -> Result<Anatomy, Error> {
         let arch = g.architecture().ok_or(Error::NoArchitecture)?.to_string();
         let key = |s: &str| g.arch_u64(s);
-        let layers = key("block_count")
-            .ok_or_else(|| Error::MissingKey(format!("{arch}.block_count")))?
-            as u32;
+        let layers =
+            key("block_count").ok_or_else(|| Error::MissingKey(format!("{arch}.block_count")))?;
+        if layers > MAX_LAYERS {
+            return Err(Error::BadMetadata(format!(
+                "{arch}.block_count is {layers}, more than the {MAX_LAYERS} layers any model has"
+            )));
+        }
+        let layers = layers as u32;
 
         let moe = match (key("expert_count"), key("expert_used_count")) {
             (Some(e), Some(u)) if e > 0 => Some(MoeShape {
@@ -257,7 +255,7 @@ impl Anatomy {
             });
         }
 
-        let (kv, kv_heads_by_layer) = match kv_layout(g, layers, &parts) {
+        let (kv, kv_heads_by_layer) = match kv_layout(g, layers, &parts)? {
             Some((shape, by_layer)) => (Some(shape), by_layer),
             None => (None, Vec::new()),
         };
@@ -290,6 +288,14 @@ impl Anatomy {
             return 0;
         };
         u64::from(heads) * u64::from(kv.key_len + kv.value_len) * elem_bytes * n_ctx
+    }
+
+    /// Bytes of KV cache per token of context over all layers, each with its
+    /// own KV head count.
+    pub fn kv_bytes_per_token(&self, elem_bytes: u64) -> u64 {
+        (0..self.layers)
+            .map(|l| self.kv_bytes(l, 1, elem_bytes))
+            .sum()
     }
 
     /// Bytes of recurrent state that `layer` needs for one sequence; 0 for a
@@ -367,45 +373,56 @@ fn layer_has_kv(names: &[&str]) -> bool {
     })
 }
 
-/// The KV cache's shape, and KV heads per layer. Per-layer `head_count_kv`
-/// arrays (LFM2 writes 0 for its convolution layers) are used as given.
-/// Otherwise every layer has the scalar count, except, when the tensor
-/// table shows K/V projections in only some layers, the others.
-fn kv_layout(g: &Gguf, layers: u32, parts: &[Part]) -> Option<(KvShape, Vec<u32>)> {
+/// The KV cache's shape, and KV heads per layer. A per-layer
+/// `head_count_kv` array (LFM2 writes 0 for its convolution layers) is used
+/// as given, and must have an integer for every layer. Otherwise every layer
+/// has the scalar count, except, when the tensor table shows K/V
+/// projections in only some layers, the others. That needs a tensor in every
+/// layer: a table that's missing layers (a partial header, the first file
+/// of a split model) says nothing about the missing ones, so then every
+/// layer keeps its cache.
+fn kv_layout(g: &Gguf, layers: u32, parts: &[Part]) -> Result<Option<(KvShape, Vec<u32>)>, Error> {
     let key = |s: &str| g.arch_u64(s);
-    let arch = g.architecture()?;
-    let heads = key("attention.head_count")?;
+    let Some(arch) = g.architecture() else {
+        return Ok(None);
+    };
+    let Some(heads) = key("attention.head_count") else {
+        return Ok(None);
+    };
     let head_dim = key("embedding_length").map(|e| e / heads.max(1));
-    let kv_key = g.get(&format!("{arch}.attention.head_count_kv"));
-    let mut by_layer: Vec<u32> = match kv_key.and_then(|v| v.as_array()) {
-        Some(a) => (0..layers as usize)
-            .map(|l| a.get(l).and_then(|v| v.as_u64()).unwrap_or(0) as u32)
-            .collect(),
+    let kv_name = format!("{arch}.attention.head_count_kv");
+    let kv_key = g.get(&kv_name);
+    let by_layer: Vec<u32> = match kv_key.and_then(|v| v.as_array()) {
+        Some(a) => {
+            if a.len() != layers as usize {
+                return Err(Error::BadMetadata(format!(
+                    "{kv_name} has {} entries for {layers} layers",
+                    a.len()
+                )));
+            }
+            a.iter()
+                .map(|v| v.as_u64().and_then(|h| u32::try_from(h).ok()))
+                .collect::<Option<Vec<u32>>>()
+                .ok_or_else(|| Error::BadMetadata(format!("{kv_name} has a non-integer entry")))?
+        }
         None => {
             let n = kv_key.and_then(|v| v.as_u64()).unwrap_or(heads) as u32;
-            vec![n; layers as usize]
-        }
-    };
-    if kv_key.and_then(|v| v.as_array()).is_none() {
-        let mut names: Vec<Vec<&str>> = vec![Vec::new(); layers as usize];
-        for p in parts {
-            if let Some(l) = p.layer {
-                let base = p.name.splitn(3, '.').nth(2).unwrap_or("");
-                names[l as usize].push(base);
-            }
-        }
-        let with_kv: Vec<bool> = names.iter().map(|n| layer_has_kv(n)).collect();
-        // A header without a tensor table (or an unknown naming) says
-        // nothing: keep every layer rather than estimate no cache at all.
-        if with_kv.iter().any(|&b| b) {
-            for (h, kv) in by_layer.iter_mut().zip(with_kv) {
-                if !kv {
-                    *h = 0;
+            let mut names: Vec<Vec<&str>> = vec![Vec::new(); layers as usize];
+            for p in parts {
+                if let Some(l) = p.layer {
+                    names[l as usize].push(p.name.splitn(3, '.').nth(2).unwrap_or(""));
                 }
             }
+            let complete = names.iter().all(|n| !n.is_empty());
+            let with_kv: Vec<bool> = names.iter().map(|n| layer_has_kv(n)).collect();
+            if complete && with_kv.iter().any(|&b| b) {
+                with_kv.iter().map(|&kv| if kv { n } else { 0 }).collect()
+            } else {
+                vec![n; layers as usize]
+            }
         }
-    }
-    Some((
+    };
+    Ok(Some((
         KvShape {
             layers: by_layer.iter().filter(|&&h| h > 0).count() as u32,
             kv_heads: by_layer.iter().copied().max().unwrap_or(0),
@@ -413,7 +430,7 @@ fn kv_layout(g: &Gguf, layers: u32, parts: &[Part]) -> Option<(KvShape, Vec<u32>
             value_len: key("attention.value_length").or(head_dim).unwrap_or(0) as u32,
         },
         by_layer,
-    ))
+    )))
 }
 
 /// Bytes of recurrent state per layer for one sequence, in f32, as
@@ -464,14 +481,18 @@ mod tests {
     }
 
     #[test]
-    fn kv_bytes() {
-        let kv = KvShape {
-            layers: 48,
-            kv_heads: 4,
-            key_len: 128,
-            value_len: 128,
-        };
-        assert_eq!(kv.bytes_per_token(2), 48 * 4 * 256 * 2);
-        assert_eq!(kv.bytes(4096, 2), 384 << 20);
+    fn layer_kv_detection() {
+        assert!(layer_has_kv(&[
+            "attn_q.weight",
+            "attn_k.weight",
+            "attn_v.weight"
+        ]));
+        assert!(layer_has_kv(&["attn_qkv.weight", "ffn_up.weight"]));
+        assert!(!layer_has_kv(&["attn_qkv.weight", "ssm_conv1d.weight"]));
+        assert!(!layer_has_kv(&[
+            "shortconv.in_proj.weight",
+            "attn_norm.weight"
+        ]));
+        assert!(!layer_has_kv(&["attn_k_norm.weight"]));
     }
 }

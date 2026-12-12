@@ -238,3 +238,66 @@ fn per_layer_kv_heads_array() {
     assert_eq!(a.recurrent.unwrap().layers, 3);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn kv_metadata_that_cant_be_real_is_refused() {
+    use aie_gguf::Value;
+    let dir = std::env::temp_dir().join(format!("aie-anatomy-badkv-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let p = dir.join("bad.gguf");
+    let open = |p: &std::path::Path| Anatomy::from_gguf(&Gguf::open_header(p).unwrap());
+
+    Writer::new()
+        .str("general.architecture", "x")
+        .u32("x.block_count", u32::MAX)
+        .write_header_file(&p)
+        .unwrap();
+    assert!(matches!(open(&p), Err(Error::BadMetadata(_))));
+
+    let base = || {
+        Writer::new()
+            .str("general.architecture", "x")
+            .u32("x.block_count", 3)
+            .u32("x.attention.head_count", 4)
+    };
+    base()
+        .kv(
+            "x.attention.head_count_kv",
+            Value::Array(4, vec![Value::U32(1), Value::U32(0)]),
+        )
+        .write_header_file(&p)
+        .unwrap();
+    let e = open(&p).unwrap_err().to_string();
+    assert!(e.contains("2 entries for 3 layers"), "{e}");
+    base()
+        .kv(
+            "x.attention.head_count_kv",
+            Value::Array(8, vec![Value::String("a".into()); 3]),
+        )
+        .write_header_file(&p)
+        .unwrap();
+    assert!(open(&p).unwrap_err().to_string().contains("non-integer"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The first file of a split model may hold only some layers' tensors: the
+/// layers it doesn't show keep their KV cache rather than losing it.
+#[test]
+fn a_partial_tensor_table_keeps_every_layers_kv() {
+    let dir = std::env::temp_dir().join(format!("aie-anatomy-partial-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let p = dir.join("part1.gguf");
+    Writer::new()
+        .str("general.architecture", "x")
+        .u32("x.block_count", 4)
+        .u32("x.attention.head_count", 4)
+        .u32("x.attention.head_count_kv", 2)
+        .tensor("blk.0.attn_k.weight", GgmlType::F32, &[4])
+        .tensor("blk.1.ssm_out.weight", GgmlType::F32, &[4])
+        .write_header_file(&p)
+        .unwrap();
+    let a = Anatomy::from_gguf(&Gguf::open_header(&p).unwrap()).unwrap();
+    assert_eq!(a.kv_heads_by_layer, [2, 2, 2, 2]);
+    assert_eq!(a.kv_bytes_per_token(2), 4 * a.kv_bytes(0, 1, 2));
+    let _ = std::fs::remove_dir_all(&dir);
+}
