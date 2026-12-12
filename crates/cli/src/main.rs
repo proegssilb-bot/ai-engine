@@ -231,65 +231,118 @@ async fn pull(host: &str, model: &str, store: Option<String>) -> Result<(), Stri
 
 /// Renders `/api/pull`'s progress for stderr. On a terminal, one line redrawn
 /// in place with `\r`. Anywhere else (a pipe, a file, journald) `\r` would
-/// pile hundreds of fragments onto one line, so each status gets its own
-/// lines instead: one per 10% step it crosses, plus the final 100%.
+/// pile hundreds of fragments onto one line, so each file gets its own lines
+/// instead: one per update that reaches a new 10% step, and always a final
+/// 100% line once the file is done.
 struct PullProgress {
     tty: bool,
-    /// The status of the progress being shown, empty when none is.
+    /// The file whose progress is being shown.
+    file: Option<FileProgress>,
+}
+
+struct FileProgress {
     status: String,
-    /// Non-terminal output: the last 10% step printed for `status`.
+    total: u64,
+    completed: u64,
+    /// Non-terminal output: the last 10% step printed (0-10).
     step: Option<u64>,
+}
+
+/// Percent done; an empty file is done as soon as it's mentioned.
+fn percent(completed: u64, total: u64) -> f64 {
+    if total == 0 {
+        100.0
+    } else {
+        100.0 * completed.min(total) as f64 / total as f64
+    }
+}
+
+/// Whole 10% steps reached, 0-10, without overflow for any byte counts.
+fn tenths(completed: u64, total: u64) -> u64 {
+    if total == 0 {
+        return 10;
+    }
+    (u128::from(completed.min(total)) * 10 / u128::from(total)) as u64
 }
 
 impl PullProgress {
     fn new(tty: bool) -> Self {
-        PullProgress {
-            tty,
-            status: String::new(),
-            step: None,
-        }
+        PullProgress { tty, file: None }
+    }
+
+    fn line(status: &str, completed: u64, total: u64) -> String {
+        format!(
+            "{status}: {:>5.1}% of {}",
+            percent(completed, total),
+            human(total)
+        )
     }
 
     /// What to print for one update; `counts` is `(total, completed)` bytes.
     fn update(&mut self, status: &str, counts: Option<(u64, u64)>) -> String {
         let Some((total, completed)) = counts else {
-            // A plain status line ends any progress line in front of it.
-            let mut out = self.finish();
+            // Files are pulled one after another and a failure ends the
+            // stream with an error, so a plain status means the file before
+            // it is done.
+            let mut out = self.end_file(true);
             out.push_str(status);
             out.push('\n');
             return out;
         };
-        let pct = 100.0 * completed as f64 / total.max(1) as f64;
-        let text = format!("{status}: {pct:>5.1}% of {}", human(total));
-        if self.tty {
-            self.status = status.to_string();
-            return format!("\r{text}   ");
-        }
         let mut out = String::new();
-        if self.status != status {
-            out.push_str(&self.finish());
-            self.status = status.to_string();
+        // A new file: another status, another size, or a count that went
+        // back (the same name pulled again).
+        let same = self
+            .file
+            .as_ref()
+            .is_some_and(|f| f.status == status && f.total == total && completed >= f.completed);
+        if !same {
+            out.push_str(&self.end_file(true));
+            self.file = Some(FileProgress {
+                status: status.to_string(),
+                total,
+                completed,
+                step: None,
+            });
         }
-        // Whole 10% steps reached; completed == total is always shown.
-        let step = (completed.min(total) * 10).checked_div(total).unwrap_or(10);
-        if self.step.is_none_or(|s| step > s) {
-            self.step = Some(step);
-            out.push_str(&text);
+        let tty = self.tty;
+        let f = self.file.as_mut().expect("set above");
+        f.completed = completed;
+        if tty {
+            out.push_str(&format!("\r{}   ", Self::line(status, completed, total)));
+            return out;
+        }
+        let step = tenths(completed, total);
+        if f.step.is_none_or(|s| step > s) {
+            f.step = Some(step);
+            out.push_str(&Self::line(status, completed, total));
             out.push('\n');
         }
         out
     }
 
-    /// Ends the progress being shown, if any: a newline on a terminal.
-    fn finish(&mut self) -> String {
-        let was_showing = !self.status.is_empty();
-        self.status.clear();
-        self.step = None;
-        if self.tty && was_showing {
-            "\n".into()
-        } else {
-            String::new()
+    /// Ends the file being shown, if any. `done` says it finished, so its
+    /// 100% line is shown even if the update saying so was never received
+    /// (the daemon drops progress updates when its client reads slowly).
+    fn end_file(&mut self, done: bool) -> String {
+        let Some(f) = self.file.take() else {
+            return String::new();
+        };
+        let complete = done && f.completed < f.total;
+        match (self.tty, complete) {
+            (true, true) => format!("\r{}   \n", Self::line(&f.status, f.total, f.total)),
+            (true, false) => "\n".into(),
+            (false, _) if done && f.step != Some(10) => {
+                format!("{}\n", Self::line(&f.status, f.total, f.total))
+            }
+            (false, _) => String::new(),
         }
+    }
+
+    /// Ends the output when the stream stops without a final status (an
+    /// error, or the daemon went away): the file in flight isn't done.
+    fn finish(&mut self) -> String {
+        self.end_file(false)
     }
 }
 
@@ -647,20 +700,73 @@ mod tests {
     }
 
     #[test]
-    fn pull_progress_on_a_terminal_redraws_one_line() {
-        let mut p = PullProgress::new(true);
-        let a = p.update("downloading x", Some((100, 10)));
-        let b = p.update("downloading x", Some((100, 11)));
-        assert!(a.starts_with('\r') && b.starts_with('\r'));
-        assert_eq!(p.update("done", None), "\ndone\n");
+    fn pull_progress_tells_apart_files_with_the_same_status() {
+        let mut p = PullProgress::new(false);
+        let mut out = String::new();
+        // Same name, different size; then the same file again from the start.
+        for (total, c) in [
+            (100, 0),
+            (100, 100),
+            (200, 0),
+            (200, 200),
+            (200, 0),
+            (200, 200),
+        ] {
+            out += &p.update("x", Some((total, c)));
+        }
+        assert_eq!(
+            out.lines().filter(|l| l.contains("100.0%")).count(),
+            3,
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn pull_progress_shows_100_percent_when_the_last_update_was_dropped() {
+        let mut p = PullProgress::new(false);
+        let mut out = p.update("x", Some((100, 0)));
+        out += &p.update("x", Some((100, 42)));
+        out += &p.update("y", Some((100, 0)));
+        assert_eq!(
+            out.lines().collect::<Vec<_>>(),
+            [
+                "x:   0.0% of 0 MiB",
+                "x:  42.0% of 0 MiB",
+                "x: 100.0% of 0 MiB",
+                "y:   0.0% of 0 MiB"
+            ]
+        );
+        // An error, though, leaves the file where it was.
         assert_eq!(p.finish(), "");
     }
 
     #[test]
-    fn pull_progress_handles_an_empty_file() {
+    fn pull_progress_on_a_terminal_redraws_one_line() {
+        let mut p = PullProgress::new(true);
+        let a = p.update("downloading x", Some((100, 10)));
+        let b = p.update("downloading x", Some((100, 100)));
+        assert!(a.starts_with('\r') && b.starts_with('\r'));
+        assert_eq!(p.update("done", None), "\ndone\n");
+        p.update("downloading y", Some((100, 10)));
+        assert_eq!(p.finish(), "\n");
+        assert_eq!(p.finish(), "");
+    }
+
+    #[test]
+    fn pull_progress_shows_an_empty_file_as_done() {
         let mut p = PullProgress::new(false);
-        assert_eq!(p.update("x", Some((0, 0))), "x:   0.0% of 0 MiB\n");
+        assert_eq!(p.update("x", Some((0, 0))), "x: 100.0% of 0 MiB\n");
         assert_eq!(p.update("x", Some((0, 0))), "");
+        assert_eq!(p.update("done", None), "done\n");
+    }
+
+    #[test]
+    fn pull_progress_survives_huge_counts() {
+        let mut p = PullProgress::new(false);
+        let out = p.update("x", Some((u64::MAX, u64::MAX - 1)));
+        assert!(out.starts_with("x:"), "{out}");
+        assert_eq!(tenths(u64::MAX, u64::MAX), 10);
+        assert_eq!(tenths(u64::MAX / 2, u64::MAX), 4);
     }
 
     #[test]
