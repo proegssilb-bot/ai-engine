@@ -50,8 +50,10 @@ pub async fn live_stats(w: &Worker) -> Value {
     json!({
         "requests": st.requests,
         "prompt_tokens": st.prompt_tokens,
+        "cached_tokens": st.cached_tokens,
         "completion_tokens": st.completion_tokens,
-        "prefill_tps": rate(st.prompt_tokens, st.prefill_ns),
+        // only decoded tokens took prefill time
+        "prefill_tps": rate(st.prompt_tokens.saturating_sub(st.cached_tokens), st.prefill_ns),
         "decode_tps": rate(st.completion_tokens.saturating_sub(st.requests), st.decode_ns),
         "last_prefill_tps": st.last_prefill_tps,
         "last_decode_tps": st.last_decode_tps,

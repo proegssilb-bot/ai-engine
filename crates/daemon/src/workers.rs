@@ -7,6 +7,7 @@ use aie_proto::worker::worker_client::WorkerClient;
 use aie_proto::worker::{StatusReply, StatusRequest};
 use aie_worker::Placement;
 use std::collections::HashMap;
+use std::hash::BuildHasher;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -132,6 +133,9 @@ impl LoadSpec {
     }
 }
 
+/// Sessions remembered at once; past this the map starts over.
+const MAX_SESSIONS: usize = 4096;
+
 pub struct Manager {
     cfg: Config,
     /// Each model's running copies.
@@ -142,6 +146,10 @@ pub struct Manager {
     /// under this, so neither sees the other half done.
     claims: StdMutex<()>,
     seq: AtomicU64,
+    /// Which copy each (model, session) last used (#18).
+    /// Which copy each client session last used, by a hash of model and session.
+    sessions: StdMutex<HashMap<u64, u32>>,
+    session_hash: std::hash::RandomState,
     /// Start workers in a systemd user scope with swap forbidden: holds the
     /// RAM tier without root, mlock or a driver (spikes/memory, phase C).
     swap_free_scope: bool,
@@ -192,6 +200,8 @@ impl Manager {
             loading: Mutex::new(()),
             claims: StdMutex::new(()),
             seq: AtomicU64::new(0),
+            sessions: StdMutex::new(HashMap::new()),
+            session_hash: std::hash::RandomState::new(),
             swap_free_scope,
         })
     }
@@ -212,8 +222,62 @@ impl Manager {
         spec: &LoadSpec,
         keep_alive: Option<Duration>,
     ) -> Result<Lease, String> {
-        // claimed for this request already, so no unload can take it
-        let w = self.get_or_load(spec).await?;
+        self.lease_for(spec, keep_alive, None).await
+    }
+
+    /// [`Manager::lease`] for a client session: it goes back to the copy
+    /// that served it last, whose cache most likely holds its conversation
+    /// (#18), even if that copy is busy. A new session, or one whose copy
+    /// is gone, gets a copy as any request does. Best effort: sessions that
+    /// share a copy also share its one cache, so alternating between them
+    /// re-reads each one's prompt.
+    pub async fn lease_for(
+        &self,
+        spec: &LoadSpec,
+        keep_alive: Option<Duration>,
+        session: Option<&str>,
+    ) -> Result<Lease, String> {
+        // only a hash is kept, so long session ids cost no memory here
+        let key = session.map(|s| self.session_hash.hash_one((&spec.name, s)));
+        let held = key.and_then(|k| self.sessions.lock().unwrap().get(&k).copied());
+        let mut w = match held {
+            Some(copy) => self.claim_copy(spec, copy).await,
+            None => None,
+        };
+        if w.is_none()
+            && held.is_some()
+            && let Some(k) = key
+        {
+            // its copy is gone: forget it, so it binds to a new one below
+            let mut m = self.sessions.lock().unwrap();
+            if m.get(&k) == held.as_ref() {
+                m.remove(&k);
+            }
+        }
+        if w.is_none() {
+            let got = self.get_or_load(spec).await?;
+            // The first request of a session to get here binds it; one that
+            // raced it (same new session, another copy) moves to that copy.
+            let bound = key.map(|k| {
+                let mut m = self.sessions.lock().unwrap();
+                // a bound on memory; sessions forgotten just pick a copy afresh
+                if m.len() >= MAX_SESSIONS && !m.contains_key(&k) {
+                    m.clear();
+                }
+                *m.entry(k).or_insert(got.copy)
+            });
+            w = match bound {
+                Some(copy) if copy != got.copy => match self.claim_copy(spec, copy).await {
+                    Some(other) => {
+                        got.active.fetch_sub(1, Ordering::SeqCst);
+                        Some(other)
+                    }
+                    None => Some(got),
+                },
+                _ => Some(got),
+            };
+        }
+        let w = w.expect("a copy was claimed above");
         *w.keep_alive.lock().unwrap() = keep_alive;
         *w.last_used.lock().unwrap() = Instant::now();
         Ok(Lease(w))
@@ -268,6 +332,22 @@ impl Manager {
         } else {
             None
         }
+    }
+
+    /// Claim copy `copy` of the model, busy or not, if it runs, can take the
+    /// request's context and isn't being unloaded.
+    async fn claim_copy(&self, spec: &LoadSpec, copy: u32) -> Option<Arc<Worker>> {
+        let w = self
+            .alive(&spec.name)
+            .await
+            .into_iter()
+            .find(|w| w.copy == copy && w.n_ctx >= spec.n_ctx)?;
+        let _c = self.claims.lock().unwrap();
+        if w.retired.load(Ordering::SeqCst) {
+            return None;
+        }
+        w.active.fetch_add(1, Ordering::SeqCst);
+        Some(w)
     }
 
     /// Mark an idle worker for unloading; false if it's serving a request

@@ -296,20 +296,21 @@ async fn serve_load_chat_place() {
     // the first is streaming (so copy 0 is busy) when the second arrives
     let mut first = c
         .post(format!("{base}/api/generate"))
+        .header("X-Session-Id", "a")
         .json(&json!({ "model": MODEL, "prompt": "Count to fifty.", "options": { "num_predict": 40 } }))
         .send()
         .await
         .unwrap();
     assert_eq!(first.status().as_u16(), 200);
     assert!(first.chunk().await.unwrap().is_some());
-    let (code, v) = post(
-        &c,
-        &base,
-        "/api/generate",
-        json!({ "model": MODEL, "prompt": "Hi", "stream": false, "options": { "num_predict": 3 } }),
-    )
-    .await;
-    assert_eq!(code, 200, "{v}");
+    let r = c
+        .post(format!("{base}/api/generate"))
+        .header("X-Session-Id", "b")
+        .json(&json!({ "model": MODEL, "prompt": "Hi", "stream": false, "options": { "num_predict": 3 } }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 200);
     let rest = first.text().await.unwrap();
     assert!(rest.contains("\"done\":true"), "{rest}");
     // each copy served exactly one of the two
@@ -344,6 +345,31 @@ async fn serve_load_chat_place() {
         .filter_map(|m| m["copy"].as_u64())
         .collect();
     assert_eq!(copies, vec![0, 1], "{ps}");
+    // sticky sessions (#18): session b is on copy 1, so the same chat twice
+    // reuses all of its prompt but the last token; on copy 0 (session a's)
+    // the cache holds another conversation
+    let chat = |key: &str| {
+        json!({ "model": MODEL, "max_tokens": 2, "temperature": 0, "prompt_cache_key": key,
+                "messages": [{ "role": "user", "content": "Name three rivers in Europe." }] })
+    };
+    let usage = |v: &Value| {
+        (
+            v["usage"]["prompt_tokens"].as_u64().unwrap(),
+            v["usage"]["prompt_tokens_details"]["cached_tokens"]
+                .as_u64()
+                .unwrap(),
+        )
+    };
+    let (code, v) = post(&c, &base, "/v1/chat/completions", chat("b")).await;
+    assert_eq!(code, 200, "{v}");
+    let (code, v) = post(&c, &base, "/v1/chat/completions", chat("b")).await;
+    assert_eq!(code, 200, "{v}");
+    let (prompt, cached) = usage(&v);
+    assert_eq!(cached, prompt - 1, "{v}");
+    let (code, v) = post(&c, &base, "/v1/chat/completions", chat("a")).await;
+    assert_eq!(code, 200, "{v}");
+    let (prompt, cached) = usage(&v);
+    assert!(cached < prompt - 1, "{v}");
     // unloading the model stops every copy
     let r = c
         .put(format!("{base}/api/aie/placement"))

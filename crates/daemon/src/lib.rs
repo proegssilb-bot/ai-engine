@@ -90,6 +90,9 @@ pub struct GenOptions {
     pub n_ctx: Option<u32>,
     /// `None` = stay loaded; `Some(0)` = unload right after.
     pub keep_alive: Option<Duration>,
+    /// The client's session: its requests go back to the copy of the model
+    /// that holds its cache (#18).
+    pub session: Option<String>,
 }
 
 impl Daemon {
@@ -277,7 +280,7 @@ impl Daemon {
         let spec = self.load_spec(&r, o.n_ctx)?;
         let lease = self
             .workers
-            .lease(&spec, o.keep_alive)
+            .lease_for(&spec, o.keep_alive, o.session.as_deref())
             .await
             .map_err(ApiError::internal)?;
         let mut client = lease.client();
