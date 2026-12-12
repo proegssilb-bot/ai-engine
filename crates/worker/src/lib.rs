@@ -7,6 +7,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod chat;
 pub mod numa;
 /// llama.cpp's dry-run memory row, for callers of [`dry_run`].
 pub use aie_llama::fit::Measured;
@@ -173,6 +174,46 @@ struct Loaded {
     threads: i32,
     /// What llama.cpp allocated on the host for this context (KV cache, scratch).
     host_alloc: numa::HostAlloc,
+    /// The model's Jinja chat template, or why there's none usable.
+    template: Result<Arc<chat::Template>, String>,
+}
+
+/// The chat template from a GGUF's metadata, with its BOS and EOS texts.
+fn chat_template(g: &aie_gguf::Gguf) -> Result<Arc<chat::Template>, String> {
+    let source = g
+        .get_str("tokenizer.chat_template")
+        .ok_or("the model has no chat template")?;
+    let tokens = g
+        .get("tokenizer.ggml.tokens")
+        .and_then(|v| v.as_array())
+        .unwrap_or_default();
+    let text = |key: &str| {
+        g.get_u64(key)
+            .and_then(|id| tokens.get(usize::try_from(id).ok()?))
+            .and_then(|t| t.as_str())
+            .unwrap_or("")
+            .to_string()
+    };
+    chat::Template::new(
+        source,
+        &text("tokenizer.ggml.bos_token_id"),
+        &text("tokenizer.ggml.eos_token_id"),
+    )
+    .map(Arc::new)
+}
+
+/// Streams a chat's parsed output as events.
+struct ChatStream {
+    parser: chat::Parser,
+}
+
+impl ChatStream {
+    fn events(outs: Vec<chat::Out>) -> impl Iterator<Item = Event> {
+        outs.into_iter().map(|o| match o {
+            chat::Out::Content(t) => Event::Text(t),
+            chat::Out::Reasoning(t) => Event::Reasoning(t),
+        })
+    }
 }
 
 #[derive(Default)]
@@ -393,6 +434,7 @@ fn load(cfg: &Config) -> Result<Loaded, String> {
         topo,
         threads,
         host_alloc,
+        template: chat_template(&gguf),
     })
 }
 
@@ -462,17 +504,34 @@ impl Worker for Service {
     ) -> Result<Response<Self::GenerateStream>, Status> {
         let req = r.into_inner();
         let model = self.0.model.clone();
+        let mut chat: Option<ChatStream> = None;
         let text = match req.input {
             Some(Input::Prompt(p)) => p,
+            // plain role and content messages: the same path, without tools
             Some(Input::Chat(c)) => {
-                let msgs: Vec<(String, String)> = c
+                let messages: Vec<serde_json::Value> = c
                     .messages
                     .into_iter()
-                    .map(|m| (m.role, m.content))
+                    .map(|m| serde_json::json!({ "role": m.role, "content": m.content }))
                     .collect();
-                model
-                    .apply_chat_template(&msgs, true)
-                    .map_err(|e| Status::invalid_argument(e.to_string()))?
+                let t = self.0.template.clone().map_err(Status::invalid_argument)?;
+                let r = t
+                    .render(&serde_json::json!({ "messages": messages }))
+                    .map_err(Status::invalid_argument)?;
+                chat = Some(ChatStream {
+                    parser: chat::Parser::new(&r),
+                });
+                r.prompt
+            }
+            Some(Input::ChatJson(j)) => {
+                let v: serde_json::Value = serde_json::from_str(&j)
+                    .map_err(|e| Status::invalid_argument(format!("chat request: {e}")))?;
+                let t = self.0.template.clone().map_err(Status::invalid_argument)?;
+                let r = t.render(&v).map_err(Status::invalid_argument)?;
+                chat = Some(ChatStream {
+                    parser: chat::Parser::new(&r),
+                });
+                r.prompt
             }
             None => return Err(Status::invalid_argument("no prompt or chat given")),
         };
@@ -499,15 +558,36 @@ impl Worker for Service {
                 let mut scan = stop::StopScanner::new(stops);
                 let mut hit_stop = false;
                 let mut cancelled = false;
+                let send = |e: Event| {
+                    tx2.blocking_send(Ok(pb::GenerateEvent { event: Some(e) }))
+                        .is_ok()
+                };
+                // Plain text streams as it comes; a chat's text goes through
+                // its parser, which says what is answer and what reasoning.
+                let emit = |chat: &mut Option<ChatStream>, out: String| -> bool {
+                    if out.is_empty() {
+                        return true;
+                    }
+                    match chat {
+                        None => send(Event::Text(out)),
+                        Some(c) => ChatStream::events(c.parser.feed(&out)).all(&send),
+                    }
+                };
                 let g = ctx.generate(&prompt, max, &sampling, |t| {
-                    let (out, hit) = scan.push(&utf8.push(&model.piece(t)));
-                    if !out.is_empty()
-                        && tx2
-                            .blocking_send(Ok(pb::GenerateEvent {
-                                event: Some(Event::Text(out)),
-                            }))
-                            .is_err()
-                    {
+                    // a chat's tags (<think>, <tool_call>) can be special
+                    // tokens: show those, and no other special token
+                    let mut piece = model.piece(t);
+                    if chat.is_some() && piece.is_empty() {
+                        let special = model.piece_special(t, true);
+                        if chat::TAGS
+                            .iter()
+                            .any(|tag| tag.as_bytes() == special.as_slice())
+                        {
+                            piece = special;
+                        }
+                    }
+                    let (out, hit) = scan.push(&utf8.push(&piece));
+                    if !emit(&mut chat, out) {
                         cancelled = true;
                         return false;
                     }
@@ -517,10 +597,18 @@ impl Worker for Service {
                 if !hit_stop && !cancelled {
                     let (rest, _) = scan.push(&utf8.finish());
                     let rest = rest + &scan.finish();
-                    if !rest.is_empty() {
-                        let _ = tx2.blocking_send(Ok(pb::GenerateEvent {
-                            event: Some(Event::Text(rest)),
-                        }));
+                    emit(&mut chat, rest);
+                }
+                if let Some(c) = chat.as_mut()
+                    && !cancelled
+                {
+                    let (outs, calls) = c.parser.finish();
+                    for e in ChatStream::events(outs) {
+                        send(e);
+                    }
+                    if !calls.is_empty() {
+                        let calls = serde_json::to_string(&calls).expect("tool calls serialize");
+                        send(Event::ToolCallsJson(calls));
                     }
                 }
                 let reason = match (g.stop, hit_stop, cancelled) {
