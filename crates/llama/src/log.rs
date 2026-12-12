@@ -122,7 +122,8 @@ fn record(level: u32, s: &str) {
 
 /// Echo llama.cpp's log to stderr as it arrives, every level.
 pub fn set_echo(on: bool) {
-    let min = if on { Level::Debug.ggml() } else { ECHO_OFF };
+    // 0 (GGML_LOG_LEVEL_NONE) too: the LLAMA_LOG/GGML_LOG macros log at it
+    let min = if on { 0 } else { ECHO_OFF };
     ECHO_MIN.store(min, Ordering::Relaxed);
 }
 
