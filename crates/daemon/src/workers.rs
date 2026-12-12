@@ -702,12 +702,15 @@ fn narrow(inherited: Option<&str>, gpus: &[u32]) -> Result<String, String> {
             let visible: Vec<&str> = v.split(',').map(str::trim).collect();
             gpus.iter()
                 .map(|g| {
-                    visible.get(*g as usize).map(|d| d.to_string()).ok_or_else(|| {
-                        format!(
-                            "copies.gpus names GPU {g}, but the daemon sees only {} ({v})",
-                            visible.len()
-                        )
-                    })
+                    visible
+                        .get(*g as usize)
+                        .map(|d| d.to_string())
+                        .ok_or_else(|| {
+                            format!(
+                                "copies.gpus names GPU {g}, but the daemon sees only {} ({v})",
+                                visible.len()
+                            )
+                        })
                 })
                 .collect::<Result<_, _>>()?
         }
@@ -787,7 +790,10 @@ mod tests {
         assert_eq!(narrow(None, &[1, 0]).unwrap(), "1,0");
         assert_eq!(narrow(Some(""), &[1]).unwrap(), "1");
         assert_eq!(narrow(Some("2,3"), &[1]).unwrap(), "3");
-        assert_eq!(narrow(Some("GPU-a, GPU-b"), &[1, 0]).unwrap(), "GPU-b,GPU-a");
+        assert_eq!(
+            narrow(Some("GPU-a, GPU-b"), &[1, 0]).unwrap(),
+            "GPU-b,GPU-a"
+        );
         assert!(narrow(Some("2,3"), &[2]).is_err());
     }
 

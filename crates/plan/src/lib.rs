@@ -292,7 +292,13 @@ mod copies_tests {
         };
         assert_eq!(shared.gpus_of(0), None);
         assert!(shared.check(2).is_ok());
-        let limit = |count| Copies { count, gpus: vec![] }.check(0);
+        let limit = |count| {
+            Copies {
+                count,
+                gpus: vec![],
+            }
+            .check(0)
+        };
         assert!(limit(MAX_COPIES).is_ok());
         assert!(limit(MAX_COPIES + 1).is_err());
     }
