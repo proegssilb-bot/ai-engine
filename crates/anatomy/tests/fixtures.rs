@@ -291,7 +291,9 @@ fn mtp_layers_are_left_out() {
             Value::Array(4, vec![Value::U32(2); 5]),
         )
         .u32("qwen4exp.attention.key_length", 256)
-        .u32("qwen4exp.attention.value_length", 256);
+        .u32("qwen4exp.attention.value_length", 256)
+        // llama.cpp needs it for qwen4exp, and so does the anatomy
+        .u32("qwen4exp.attention.indexer.key_length", 128);
     for l in 0..5 {
         for t in ["attn_q", "attn_k", "attn_v", "attn_output"] {
             w = w.tensor(format!("blk.{l}.{t}.weight"), GgmlType::F32, &[4]);
