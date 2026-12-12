@@ -294,7 +294,7 @@ impl Anatomy {
             })
         });
 
-        let indexer_kv_len = indexer_kv_len(g, &arch);
+        let indexer_kv_len = indexer_kv_len(g, &arch)?;
         Ok(Anatomy {
             architecture: arch,
             layers,
@@ -467,32 +467,53 @@ fn kv_layout(g: &Gguf, layers: u32, parts: &[Part]) -> Result<Option<(KvShape, V
     )))
 }
 
-/// Bytes of recurrent state per layer for one sequence, in f32, as
-/// llama.cpp's `n_embd_r() + n_embd_s()` computes it for Mamba-style SSMs
-/// (and the gated delta nets of Qwen3-Next and Qwen 4, which use the same
-/// keys) and for LFM2's short convolutions. `None` if the model has neither.
 /// Cache elements per token of a sparse-attention indexer, per layer with a
 /// KV cache. As llama.cpp sizes it for `qwen4exp`: one key of
 /// `indexer.key_length` per token, and next to it the pooled key when the
 /// keys are pooled (any `attention.compress_ratios` above 0). Other
 /// architectures with an indexer cache it differently and aren't counted.
-fn indexer_kv_len(g: &Gguf, arch: &str) -> u32 {
+///
+/// llama.cpp refuses a `qwen4exp` model without a nonzero
+/// `attention.indexer.key_length`, so that is bad metadata here too, as is
+/// a compress ratio that isn't an integer. A missing `compress_ratios`
+/// means unpooled keys, as in llama.cpp.
+fn indexer_kv_len(g: &Gguf, arch: &str) -> Result<u32, Error> {
     if arch != "qwen4exp" {
-        return 0;
+        return Ok(0);
     }
-    let Some(key_len) = g.arch_u64("attention.indexer.key_length") else {
-        return 0;
+    let key_name = format!("{arch}.attention.indexer.key_length");
+    let key_len = match g.arch_u64("attention.indexer.key_length") {
+        Some(n) if n > 0 => n,
+        _ => {
+            return Err(Error::BadMetadata(format!(
+                "{key_name} is missing or 0; a {arch} model needs it"
+            )));
+        }
     };
-    let pooled = g
-        .get(&format!("{arch}.attention.compress_ratios"))
-        .is_some_and(|v| match v.as_array() {
-            Some(a) => a.iter().any(|r| r.as_u64().is_some_and(|r| r > 0)),
-            None => v.as_u64().is_some_and(|r| r > 0),
-        });
+    let ratios_name = format!("{arch}.attention.compress_ratios");
+    let pooled = match g.get(&ratios_name) {
+        None => false,
+        Some(v) => {
+            let ratios: Vec<Option<u64>> = match v.as_array() {
+                Some(a) => a.iter().map(|r| r.as_u64()).collect(),
+                None => vec![v.as_u64()],
+            };
+            if ratios.iter().any(Option::is_none) {
+                return Err(Error::BadMetadata(format!(
+                    "{ratios_name} has a non-integer entry"
+                )));
+            }
+            ratios.into_iter().flatten().any(|r| r > 0)
+        }
+    };
     let rows = if pooled { 2 } else { 1 };
-    u32::try_from(key_len * rows).unwrap_or(u32::MAX)
+    Ok(u32::try_from(key_len.saturating_mul(rows)).unwrap_or(u32::MAX))
 }
 
+/// Bytes of recurrent state per layer for one sequence, in f32, as
+/// llama.cpp's `n_embd_r() + n_embd_s()` computes it for Mamba-style SSMs
+/// (and the gated delta nets of Qwen3-Next and Qwen 4, which use the same
+/// keys) and for LFM2's short convolutions. `None` if the model has neither.
 fn recurrent_state_bytes(g: &Gguf) -> Option<u64> {
     let key = |s: &str| g.arch_u64(s);
     if let Some(l_cache) = key("shortconv.l_cache") {

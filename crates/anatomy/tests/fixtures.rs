@@ -421,5 +421,21 @@ fn qwen4_counts_the_indexer_key_cache() {
 
     let a = header("unpooled.gguf", 0);
     assert_eq!(a.indexer_kv_len, 128);
+
+    // llama.cpp won't load a qwen4exp model without the indexer's key
+    // length, so neither does the anatomy
+    let p = dir.join("no-indexer.gguf");
+    Writer::new()
+        .str("general.architecture", "qwen4exp")
+        .u32("qwen4exp.block_count", 4)
+        .u32("qwen4exp.embedding_length", 2048)
+        .u32("qwen4exp.attention.head_count", 16)
+        .u32("qwen4exp.attention.head_count_kv", 2)
+        .write_header_file(&p)
+        .unwrap();
+    assert!(matches!(
+        Anatomy::from_gguf(&Gguf::open_header(&p).unwrap()),
+        Err(Error::BadMetadata(_))
+    ));
     let _ = std::fs::remove_dir_all(&dir);
 }
