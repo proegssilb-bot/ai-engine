@@ -115,7 +115,10 @@ fn options(d: &crate::Daemon, r: &Req, headers: &HeaderMap) -> GenOptions {
         top_k: r.top_k,
         top_p: r.top_p,
         min_p: r.min_p,
-        seed: r.seed.and_then(|v| u32::try_from(v).ok()),
+        // a negative seed asks for a random one (ollama's and llama.cpp's
+        // -1): llama.cpp's u32::MAX, not "unset", which a model's own seed
+        // would fill
+        seed: r.seed.map(|v| u32::try_from(v).unwrap_or(u32::MAX)),
     };
     GenOptions {
         sampling: s,

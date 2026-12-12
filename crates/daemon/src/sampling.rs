@@ -162,11 +162,19 @@ pub fn merge(registry: &BTreeMap<String, Value>, gguf: BTreeMap<String, Value>) 
     for (k, v) in registry {
         if usable(k, v) {
             out.insert(k.clone(), v.clone());
-        } else {
-            eprintln!("ignoring the registry's {k} = {v}: not the type it needs");
         }
     }
     ModelDefaults(out)
+}
+
+/// Say which registry values [`merge`] passes over. Once per model file
+/// read, not per request.
+fn warn_unusable(name: &str, registry: &BTreeMap<String, Value>) {
+    for (k, v) in registry {
+        if !usable(k, v) {
+            eprintln!("{name}: ignoring the registry's {k} = {v}: not the type it needs");
+        }
+    }
 }
 
 /// What identifies a file's contents without reading it: the file it
@@ -199,8 +207,10 @@ fn registry(r: &Resolved) -> BTreeMap<String, Value> {
 
 impl Cache {
     /// A resolved model's defaults. A header that can't be read gives none
-    /// from the GGUF (the load will report the problem).
-    pub fn get(&self, r: &Resolved) -> ModelDefaults {
+    /// from the GGUF (the load will report the problem). The lock is never
+    /// held while a header is read, and the read runs off the async
+    /// threads, so a cold model doesn't hold up other requests.
+    pub async fn get(&self, r: &Resolved) -> ModelDefaults {
         let registry = registry(r);
         use std::os::unix::fs::MetadataExt;
         let meta = std::fs::metadata(&r.path).ok();
@@ -214,15 +224,23 @@ impl Cache {
         );
         // keyed by the file it really is, so aliases of one file share an entry
         let key = stamp.0.clone().unwrap_or_else(|| r.path.clone());
-        let mut cache = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((seen, d)) = cache.get(&key)
-            && *seen == stamp
         {
-            return merge(&registry, d.clone());
+            let cache = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((seen, d)) = cache.get(&key)
+                && *seen == stamp
+            {
+                return merge(&registry, d.clone());
+            }
         }
-        let gguf = aie_gguf::Gguf::open_header(&r.path)
+        let path = r.path.clone();
+        let gguf = tokio::task::spawn_blocking(move || aie_gguf::Gguf::open_header(&path))
+            .await
+            .ok()
+            .and_then(Result::ok)
             .map(|g| from_gguf(&g))
             .unwrap_or_default();
+        warn_unusable(&r.name, &registry);
+        let mut cache = self.0.lock().unwrap_or_else(|e| e.into_inner());
         if cache.len() >= CACHE_FILES && !cache.contains_key(&key) {
             cache.clear();
         }

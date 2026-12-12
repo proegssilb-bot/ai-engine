@@ -63,7 +63,10 @@ fn gen_options(
         top_k: o.top_k,
         top_p: o.top_p,
         min_p: o.min_p,
-        seed: o.seed.and_then(|v| u32::try_from(v).ok()),
+        // a negative seed asks for a random one (ollama's and llama.cpp's
+        // -1): llama.cpp's u32::MAX, not "unset", which a model's own seed
+        // would fill
+        seed: o.seed.map(|v| u32::try_from(v).unwrap_or(u32::MAX)),
     };
     Ok(GenOptions {
         sampling: s,

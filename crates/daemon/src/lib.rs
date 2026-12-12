@@ -283,7 +283,7 @@ impl Daemon {
         ApiError,
     > {
         let r = self.resolve(model)?;
-        let defaults = self.defaults.get(&r);
+        let defaults = self.defaults.get(&r).await;
         let sampling = defaults.apply(&o.sampling);
         // an omitted stop list takes the model's; an explicit [] means none
         let stop = o.stop.unwrap_or_else(|| defaults.stop());
