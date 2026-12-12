@@ -94,7 +94,7 @@ async fn serve_load_chat_place() {
     let (code, v) = post(&c, &base, "/api/show", json!({ "model": MODEL })).await;
     assert_eq!(code, 200, "{v}");
     assert_eq!(v["details"]["quantization_level"], "Q8_0", "{v}");
-    assert_eq!(v["capabilities"], json!(["completion", "tools", "thinking"]));
+    assert_eq!(v["capabilities"], json!(["completion"]));
     let ver: Value = c
         .get(format!("{base}/api/version"))
         .send()

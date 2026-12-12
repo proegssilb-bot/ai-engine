@@ -63,6 +63,10 @@ pub fn file_type_name(ft: u64) -> Option<&'static str> {
         30 => "IQ4_XS",
         31 => "IQ1_M",
         32 => "BF16",
+        // no longer written, but older files still carry them
+        33 => "Q4_0_4_4",
+        34 => "Q4_0_4_8",
+        35 => "Q4_0_8_8",
         36 => "TQ1_0",
         37 => "TQ2_0",
         38 => "MXFP4",
@@ -74,22 +78,44 @@ pub fn file_type_name(ft: u64) -> Option<&'static str> {
     })
 }
 
-/// ollama's `capabilities`, from what the chat template can do.
-pub fn capabilities(template: &str) -> Vec<&'static str> {
+/// The capabilities this API actually serves. A capability is advertised
+/// only when the template has it *and* it is in this list, so clients never
+/// get a plain completion back for a feature they were told works. Tool
+/// calls and thinking join when the chat endpoints handle them (#11);
+/// `insert` needs `suffix` on `/api/generate`; `vision` needs projector
+/// (mmproj) support, which ollama keys it on rather than the template.
+const SERVED: &[&str] = &["completion"];
+
+/// ollama's `capabilities`, from what the chat templates can do (the
+/// default and any named variants), limited to what is [`SERVED`].
+pub fn capabilities<'a>(templates: impl IntoIterator<Item = &'a str>) -> Vec<&'static str> {
     let mut out = vec!["completion"];
-    if template.contains("tools") || template.contains("tool_calls") {
+    let templates: Vec<&str> = templates.into_iter().collect();
+    let any = |keys: &[&str]| templates.iter().any(|t| keys.iter().any(|k| t.contains(k)));
+    if any(&["tools", "tool_calls"]) {
         out.push("tools");
     }
-    if ["enable_thinking", "reasoning_content", "<think>"]
-        .iter()
-        .any(|k| template.contains(k))
-    {
+    if any(&["enable_thinking", "reasoning_content", "<think>"]) {
         out.push("thinking");
     }
-    if template.contains("suffix") {
+    if any(&["suffix"]) {
         out.push("insert");
     }
+    out.retain(|c| SERVED.contains(c));
     out
+}
+
+/// Every chat template in the file: `tokenizer.chat_template` and the named
+/// variants (`tokenizer.chat_template.<name>`, e.g. `tool_use`), which is
+/// how llama.cpp's converter stores Hugging Face's list of templates.
+fn chat_templates(g: &aie_gguf::Gguf) -> Vec<&str> {
+    g.metadata
+        .iter()
+        .filter(|(k, _)| {
+            *k == "tokenizer.chat_template" || k.starts_with("tokenizer.chat_template.")
+        })
+        .filter_map(|(_, v)| v.as_str())
+        .collect()
 }
 
 #[derive(Deserialize, Default)]
@@ -360,8 +386,9 @@ pub fn details(path: &std::path::Path) -> Value {
     // bytes only when there's none (mixed quants rarely match it)
     let quant = g
         .get_u64("general.file_type")
-        .and_then(file_type_name)
-        .map(String::from)
+        // a value this table doesn't know is still the file's label:
+        // report it as ollama does rather than guess from the tensors
+        .map(|ft| file_type_name(ft).unwrap_or("unknown").to_string())
         .or_else(|| by_type.into_iter().max_by_key(|(_, b)| *b).map(|(t, _)| t))
         .unwrap_or_default();
     let size = if params >= 1_000_000_000 {
@@ -431,7 +458,7 @@ pub async fn show(st: State, Body(r): Body<ModelReq>) -> Result<Json<Value>, Api
         "template": template,
         "details": details(&res.path),
         "model_info": info,
-        "capabilities": capabilities(&template),
+        "capabilities": capabilities(chat_templates(&g)),
         "modified_at": rfc3339(SystemTime::now()),
     })))
 }
@@ -564,17 +591,39 @@ mod tests {
         assert_eq!(d["quantization_level"], "Q6_K");
         assert_eq!(file_type_name(26), Some("IQ3_S"));
         assert_eq!(file_type_name(39), Some("NVFP4"));
+        assert_eq!(file_type_name(33), Some("Q4_0_4_4"));
+        assert_eq!(file_type_name(35), Some("Q4_0_8_8"));
+        // llama.h in vendor/llama.cpp: LLAMA_FTYPE_MOSTLY_F8_E4M3 = 42
+        assert_eq!(file_type_name(42), Some("F8_E4M3"));
         assert_eq!(file_type_name(1024), None);
+        // a label the table doesn't know is not replaced by a guess
+        let p = gguf("ftunknown", Some(999));
+        let d = details(&p);
+        std::fs::remove_file(&p).ok();
+        assert_eq!(d["quantization_level"], "unknown");
     }
 
     #[test]
     fn capabilities_follow_the_chat_template() {
-        assert_eq!(capabilities(""), vec!["completion"]);
+        assert_eq!(capabilities([""]), vec!["completion"]);
+        // the template has them, but the API doesn't serve them yet
         let qwen = "{%- if tools %}...{%- if enable_thinking is defined %}<think>";
-        assert_eq!(capabilities(qwen), vec!["completion", "tools", "thinking"]);
+        assert_eq!(capabilities([qwen]), vec!["completion"]);
         assert_eq!(
-            capabilities("{{ prefix }}<fim>{{ suffix }}"),
-            vec!["completion", "insert"]
+            capabilities(["{{ prefix }}<fim>{{ suffix }}"]),
+            vec!["completion"]
         );
+    }
+
+    #[test]
+    fn named_template_variants_are_read_too() {
+        let w = aie_gguf::write::Writer::new()
+            .str("tokenizer.chat_template", "{{ messages }}")
+            .str("tokenizer.chat_template.tool_use", "{% if tools %}")
+            .tensor("t", GgmlType::F32, &[1]);
+        let mut buf = Vec::new();
+        w.write(&mut buf).unwrap();
+        let g = aie_gguf::Gguf::from_reader(&buf[..]).unwrap();
+        assert_eq!(chat_templates(&g), vec!["{{ messages }}", "{% if tools %}"]);
     }
 }
