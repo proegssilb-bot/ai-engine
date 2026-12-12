@@ -39,19 +39,40 @@ pub struct Daemon {
     pub defaults: sampling::Cache,
 }
 
-/// An API error: HTTP status and message.
+/// An API error: HTTP status, message, and a machine-readable code for the
+/// errors clients act on (OpenAI's `error.code`).
 #[derive(Debug)]
-pub struct ApiError(pub u16, pub String);
+pub struct ApiError(pub u16, pub String, pub Option<&'static str>);
+
+/// The code OpenAI (and llama-server, vLLM) give a prompt that doesn't fit
+/// the context. Agent clients key on it to compact the conversation and retry.
+pub const CONTEXT_LENGTH_EXCEEDED: &str = "context_length_exceeded";
 
 impl ApiError {
     pub fn not_found(m: impl Into<String>) -> Self {
-        ApiError(404, m.into())
+        ApiError(404, m.into(), None)
     }
     pub fn bad_request(m: impl Into<String>) -> Self {
-        ApiError(400, m.into())
+        ApiError(400, m.into(), None)
     }
     pub fn internal(m: impl Into<String>) -> Self {
-        ApiError(500, m.into())
+        ApiError(500, m.into(), None)
+    }
+    pub fn context_length_exceeded(m: impl Into<String>) -> Self {
+        ApiError(400, m.into(), Some(CONTEXT_LENGTH_EXCEEDED))
+    }
+
+    /// A worker's gRPC error. The worker answers `OutOfRange` for a prompt
+    /// longer than the context and `InvalidArgument` for a request it can't
+    /// render or tokenize; both are the client's to fix. Anything else is
+    /// the server's.
+    pub fn from_worker(s: &tonic::Status) -> Self {
+        let m = s.message().to_string();
+        match s.code() {
+            tonic::Code::OutOfRange => ApiError::context_length_exceeded(m),
+            tonic::Code::InvalidArgument => ApiError::bad_request(m),
+            _ => ApiError::internal(m),
+        }
     }
 }
 
@@ -276,12 +297,20 @@ impl Daemon {
             max_tokens: o.max_tokens,
             stop,
         };
-        let stream = client
-            .generate(req)
-            .await
-            .map_err(|s| ApiError::internal(s.message().to_string()))?
-            .into_inner();
         let unload_after = o.keep_alive == Some(Duration::ZERO);
+        let stream = match client.generate(req).await {
+            Ok(s) => s.into_inner(),
+            Err(s) => {
+                // Refused before streaming (e.g. the prompt doesn't fit):
+                // release the worker as the stream's end would have,
+                // unloading it if the request asked for keep_alive 0.
+                drop(lease);
+                if unload_after {
+                    self.workers.unload(&r.name).await;
+                }
+                return Err(ApiError::from_worker(&s));
+            }
+        };
         let workers = self.workers.clone();
         let name = r.name.clone();
         let guarded = LeasedStream {
@@ -291,7 +320,7 @@ impl Daemon {
         };
         Ok((
             r,
-            guarded.map(|item| item.map_err(|s| ApiError::internal(s.message().to_string()))),
+            guarded.map(|item| item.map_err(|s| ApiError::from_worker(&s))),
         ))
     }
 }
