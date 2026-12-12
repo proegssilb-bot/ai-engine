@@ -165,3 +165,150 @@ async fn refuses_what_isnt_a_whole_gguf() {
     assert!(missing.contains("nope.gguf"), "{missing}");
     assert!(store.list().unwrap().is_empty());
 }
+
+fn ino(p: &Path) -> u64 {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(p).unwrap().ino()
+}
+
+#[tokio::test]
+async fn copy_mode_never_shares_the_source() {
+    let d = dir("copy-after-link");
+    let src = d.0.join("m.gguf");
+    gguf(&src, None, "a");
+    let store = Store::open(d.0.join("store")).unwrap();
+    let linked = store
+        .add(&src, &added("linked"), AddMode::LinkOrCopy, &mut |_| {})
+        .await
+        .unwrap();
+    let blob = store.blob_path(&linked.manifest.files[0].sha256);
+    assert_eq!(ino(&blob), ino(&src));
+    // The blob is already there, as a link to src: --copy still copies.
+    store
+        .add(&src, &added("copied"), AddMode::Copy, &mut |_| {})
+        .await
+        .unwrap();
+    assert_ne!(ino(&blob), ino(&src));
+    assert_eq!(std::fs::read(&blob).unwrap(), std::fs::read(&src).unwrap());
+}
+
+#[tokio::test]
+async fn a_blob_with_the_wrong_bytes_is_replaced() {
+    let d = dir("corrupt");
+    let src = d.0.join("m.gguf");
+    gguf(&src, None, "a");
+    let store = Store::open(d.0.join("store")).unwrap();
+    let m = store
+        .add(&src, &added("m"), AddMode::Copy, &mut |_| {})
+        .await
+        .unwrap();
+    let blob = store.blob_path(&m.manifest.files[0].sha256);
+    let len = std::fs::metadata(&blob).unwrap().len() as usize;
+    std::fs::write(&blob, vec![0u8; len]).unwrap();
+    store
+        .add(&src, &added("m"), AddMode::LinkOrCopy, &mut |_| {})
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read(&blob).unwrap(), std::fs::read(&src).unwrap());
+}
+
+#[tokio::test]
+async fn refuses_a_fifo_and_an_unchecked_name() {
+    let d = dir("fifo");
+    let store = Store::open(d.0.join("store")).unwrap();
+    let fifo = d.0.join("pipe.gguf");
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    // returns instead of blocking on a pipe with no writer
+    let e = store
+        .add(&fifo, &added("x"), AddMode::LinkOrCopy, &mut |_| {})
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("isn't a regular file"), "{e}");
+    let src = d.0.join("m.gguf");
+    gguf(&src, None, "a");
+    let sneaky = LocalRef {
+        name: "../../escape".into(),
+        tag: "latest".into(),
+    };
+    assert!(
+        store
+            .add(&src, &sneaky, AddMode::LinkOrCopy, &mut |_| {})
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn finds_split_parts_beside_a_symlinked_first_part() {
+    let d = dir("symlink-split");
+    std::fs::create_dir_all(d.0.join("real")).unwrap();
+    std::fs::create_dir_all(d.0.join("model")).unwrap();
+    let target = d.0.join("real/big-00001-of-00002.gguf");
+    gguf(&target, Some((2, 0)), "a");
+    let first = d.0.join("model/big-00001-of-00002.gguf");
+    std::os::unix::fs::symlink(&target, &first).unwrap();
+    gguf(
+        &d.0.join("model/big-00002-of-00002.gguf"),
+        Some((2, 1)),
+        "b",
+    );
+    let store = Store::open(d.0.join("store")).unwrap();
+    let m = store
+        .add(&first, &added("big"), AddMode::LinkOrCopy, &mut |_| {})
+        .await
+        .unwrap();
+    assert_eq!(m.manifest.files.len(), 2);
+    // linked to the real file, not to the symlink
+    assert_eq!(
+        ino(&store.blob_path(&m.manifest.files[0].sha256)),
+        ino(&target)
+    );
+}
+
+#[tokio::test]
+async fn replacing_a_model_frees_its_old_blobs() {
+    let d = dir("replace");
+    let (a, b) = (d.0.join("a.gguf"), d.0.join("b.gguf"));
+    gguf(&a, None, "a");
+    gguf(&b, None, "b");
+    let store = Store::open(d.0.join("store")).unwrap();
+    let old = store
+        .add(&a, &added("m"), AddMode::Copy, &mut |_| {})
+        .await
+        .unwrap();
+    let new = store
+        .add(&b, &added("m"), AddMode::Copy, &mut |_| {})
+        .await
+        .unwrap();
+    assert!(!store.blob_path(&old.manifest.files[0].sha256).exists());
+    assert!(store.blob_path(&new.manifest.files[0].sha256).exists());
+    assert_eq!(
+        std::fs::read(&new.path).unwrap(),
+        std::fs::read(&b).unwrap()
+    );
+}
+
+#[tokio::test]
+async fn an_unreadable_manifest_is_listed_around_but_never_collected_around() {
+    let d = dir("unreadable");
+    let src = d.0.join("m.gguf");
+    gguf(&src, None, "a");
+    let store = Store::open(d.0.join("store")).unwrap();
+    store
+        .add(&src, &added("m"), AddMode::Copy, &mut |_| {})
+        .await
+        .unwrap();
+    // say, a manifest a newer version wrote
+    let future = d.0.join("store/manifests/future.json");
+    std::fs::write(&future, r#"{"schema": 9, "source": {"Martian": {}}}"#).unwrap();
+    assert_eq!(store.list().unwrap().len(), 1);
+    // its blobs can't be known, so nothing is collected
+    assert!(store.gc().is_err());
+}

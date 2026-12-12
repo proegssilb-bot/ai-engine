@@ -478,9 +478,25 @@ pub async fn add(st: State, Body(r): Body<AddReq>) -> Result<Response, ApiError>
             "path must be absolute (it is read by the daemon, not the client)",
         ));
     }
-    st.0.stores
-        .pick(r.store.as_deref())
-        .map_err(ApiError::bad_request)?;
+    let into =
+        st.0.stores
+            .pick(r.store.as_deref())
+            .map_err(ApiError::bad_request)?
+            .root()
+            .to_path_buf();
+    // Requests find the first store that has a name; adding it to another
+    // would leave the new files unreachable.
+    if let Some(holder) =
+        st.0.stores
+            .holder(&ModelRef::Added(target.clone()))
+            .map_err(|e| ApiError::internal(e.to_string()))?
+        && holder != into
+    {
+        return Err(ApiError::bad_request(format!(
+            "{target} is already in the store at {}; add it there, or remove it first",
+            holder.display()
+        )));
+    }
     let mode = if r.copy {
         aie_store::AddMode::Copy
     } else {
@@ -507,6 +523,8 @@ pub async fn add(st: State, Body(r): Body<AddReq>) -> Result<Response, ApiError>
             .await;
         let _ = match result {
             Ok(m) => {
+                // a worker still serving the files this replaced
+                d.workers.unload(&m.manifest.name).await;
                 let _ = tx
                     .send(json!({ "status": format!("added {}", m.manifest.name) }))
                     .await;
@@ -539,6 +557,9 @@ pub async fn delete(st: State, Body(r): Body<ModelReq>) -> Result<Response, ApiE
             "local files aren't deleted; remove them yourself",
         ));
     }
+    // Not while a pull or add is between placing blobs and committing its
+    // manifest: removal's garbage collection would take those blobs.
+    let _one = st.0.pulling.lock().await;
     st.0.stores
         .remove(&target)
         .map_err(|e| ApiError::internal(e.to_string()))?;

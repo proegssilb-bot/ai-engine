@@ -459,6 +459,10 @@ impl Store {
     /// then hard-linked into the blobs when `mode` allows and the file is on
     /// the store's filesystem, or copied. A hard link shares the file:
     /// editing the original in place would change the stored model.
+    ///
+    /// Callers serialise this with pulls and removals: a removal's garbage
+    /// collection between placing the blobs and committing the manifest
+    /// would delete them.
     pub async fn add(
         &self,
         first: &Path,
@@ -466,7 +470,11 @@ impl Store {
         mode: AddMode,
         progress: &mut (dyn FnMut(Progress) + Send),
     ) -> Result<Model, Error> {
-        let first = std::fs::canonicalize(first)
+        // the fields are public: don't let an unchecked name reach a path
+        let r = LocalRef::new(&r.name, Some(&r.tag)).map_err(|e| Error::Invalid(e.to_string()))?;
+        // Split parts are found beside the path as given (a symlink's
+        // siblings), then each part is read through its real path.
+        let first = std::path::absolute(first)
             .map_err(|e| Error::NotFound(format!("{}: {e}", first.display())))?;
         let shards = {
             let f = first.clone();
@@ -477,6 +485,8 @@ impl Store {
                     Error::Invalid(format!("{}: not a usable GGUF: {e}", first.display()))
                 })?
         };
+        let replacing = self.get(&ModelRef::Added(r.clone()))?.is_some();
+        let mut created = Vec::new();
         let mut files = Vec::new();
         for s in &shards {
             let name = s
@@ -492,8 +502,23 @@ impl Store {
             } else {
                 format!("{name}.gguf")
             };
-            let (sha256, size) = hash_file(&s.path, &link_name, progress).await?;
-            self.place_blob(&s.path, &sha256, size, mode).await?;
+            let placed = match std::fs::canonicalize(&s.path) {
+                Ok(real) => {
+                    self.place(&real, &link_name, mode, &mut created, progress)
+                        .await
+                }
+                Err(e) => Err(Error::NotFound(format!("{}: {e}", s.path.display()))),
+            };
+            let (sha256, size) = match placed {
+                Ok(x) => x,
+                Err(e) => {
+                    // nothing refers to what this add put in the store yet
+                    for p in &created {
+                        std::fs::remove_file(p).ok();
+                    }
+                    return Err(e);
+                }
+            };
             files.push(FileEntry {
                 path: link_name,
                 sha256,
@@ -514,63 +539,163 @@ impl Store {
                 .map(|d| d.as_secs())
                 .unwrap_or(0),
         };
-        self.commit(&m)
+        let model = match self.commit(&m) {
+            Ok(model) => model,
+            Err(e) => {
+                for p in &created {
+                    std::fs::remove_file(p).ok();
+                }
+                return Err(e);
+            }
+        };
+        if replacing {
+            // blobs only the replaced files used
+            self.gc()?;
+        }
+        Ok(model)
     }
 
-    /// Put `src` (hashed to `sha256`) into the blobs: nothing to do if the
-    /// blob is there, else a hard link, else a copy verified by size.
-    async fn place_blob(
+    /// Put one file in the blobs and return its SHA-256 and size. Every
+    /// blob accepted holds exactly the bytes hashed: a copy is hashed as
+    /// it's written; a hard link is to the very file hashed, unchanged
+    /// meanwhile; a blob already there is hashed again unless it is that
+    /// file. Blobs this creates are pushed to `created`.
+    async fn place(
         &self,
         src: &Path,
-        sha256: &str,
-        size: u64,
+        name: &str,
         mode: AddMode,
-    ) -> Result<(), Error> {
-        let dest = self.blob_path(sha256);
-        if tokio::fs::metadata(&dest)
-            .await
-            .is_ok_and(|m| m.len() == size)
-        {
-            return Ok(());
-        }
-        if mode == AddMode::LinkOrCopy && tokio::fs::hard_link(src, &dest).await.is_ok() {
-            return Ok(());
-        }
-        let partial = dest.with_extension("partial");
-        let copied = tokio::fs::copy(src, &partial).await?;
-        if copied != size {
-            tokio::fs::remove_file(&partial).await.ok();
-            return Err(Error::Invalid(format!(
-                "{}: copied {copied} bytes, expected {size} (did it change while adding?)",
+        created: &mut Vec<PathBuf>,
+        progress: &mut (dyn FnMut(Progress) + Send),
+    ) -> Result<(String, u64), Error> {
+        let changed = || {
+            Error::Invalid(format!(
+                "{}: changed while it was being added; try again",
                 src.display()
-            )));
+            ))
+        };
+        let blobs = self.root.join("blobs/sha256");
+        std::fs::create_dir_all(&blobs)?;
+        let temp = blobs.join(format!(
+            "add-{}-{}.partial",
+            std::process::id(),
+            created.len()
+        ));
+        if mode == AddMode::Copy {
+            // A copy of its own, even if the blob exists as a link to src.
+            created.push(temp.clone());
+            let (sha, size) = copy_hashed(src, &temp, name, progress).await?;
+            let dest = self.blob_path(&sha);
+            let new = !dest.exists();
+            tokio::fs::rename(&temp, &dest).await?;
+            created.pop();
+            if new {
+                created.push(dest);
+            }
+            return Ok((sha, size));
         }
-        tokio::fs::rename(&partial, &dest).await?;
-        Ok(())
+        let before = std::fs::metadata(src)?;
+        let (sha, size) = hash_file(src, name, progress).await?;
+        let after = std::fs::metadata(src)?;
+        if !same_file_state(&before, &after) {
+            return Err(changed());
+        }
+        let dest = self.blob_path(&sha);
+        if let Ok(have) = std::fs::metadata(&dest) {
+            use std::os::unix::fs::MetadataExt;
+            if (have.dev(), have.ino()) == (after.dev(), after.ino()) {
+                return Ok((sha, size));
+            }
+            if have.len() == size && hash_file(&dest, name, progress).await?.0 == sha {
+                return Ok((sha, size));
+            }
+            // a blob that isn't what its name says: replace it below
+        }
+        let new = !dest.exists();
+        created.push(temp.clone());
+        if tokio::fs::hard_link(src, &temp).await.is_ok() {
+            // still the file that was hashed?
+            if !std::fs::metadata(&temp).is_ok_and(|m| same_file_state(&after, &m)) {
+                return Err(changed());
+            }
+        } else {
+            // another filesystem: copy, and check the copy is what was hashed
+            let (copied, _) = copy_hashed(src, &temp, name, progress).await?;
+            if copied != sha {
+                return Err(changed());
+            }
+        }
+        tokio::fs::rename(&temp, &dest).await?;
+        created.pop();
+        if new {
+            created.push(dest);
+        }
+        Ok((sha, size))
     }
 
-    /// Write the manifest and the symlink folder.
+    /// Write the manifest and the symlink folder. A model already there is
+    /// replaced only once the new folder and manifest are fully written: if
+    /// anything fails first, the old one is left as it was.
     fn commit(&self, m: &Manifest) -> Result<Model, Error> {
         let (ns, tag) = m.source.key();
         let dir = self.model_dir(&ns, &tag);
-        if dir.exists() {
-            std::fs::remove_dir_all(&dir)?;
+        let parent = dir.parent().unwrap();
+        std::fs::create_dir_all(parent)?;
+        let leaf = dir.file_name().unwrap().to_string_lossy().into_owned();
+        let pid = std::process::id();
+        let new_dir = parent.join(format!(".{leaf}.new-{pid}"));
+        let old_dir = parent.join(format!(".{leaf}.old-{pid}"));
+        if new_dir.exists() {
+            std::fs::remove_dir_all(&new_dir)?;
         }
-        std::fs::create_dir_all(&dir)?;
+        std::fs::create_dir_all(&new_dir)?;
         let depth = dir.strip_prefix(&self.root).unwrap().components().count();
         let up: PathBuf = std::iter::repeat_n("..", depth).collect();
-        for f in &m.files {
-            let base = f.path.rsplit('/').next().unwrap();
-            std::os::unix::fs::symlink(up.join("blobs/sha256").join(&f.sha256), dir.join(base))?;
+        let written = (|| -> Result<PathBuf, Error> {
+            for f in &m.files {
+                let base = f.path.rsplit('/').next().unwrap();
+                std::os::unix::fs::symlink(
+                    up.join("blobs/sha256").join(&f.sha256),
+                    new_dir.join(base),
+                )?;
+            }
+            let mp = self.manifest_path(&ns, &tag);
+            std::fs::create_dir_all(mp.parent().unwrap())?;
+            let tmp = mp.with_extension("json.tmp");
+            std::fs::write(
+                &tmp,
+                serde_json::to_vec_pretty(m).map_err(|e| Error::Manifest(e.to_string()))?,
+            )?;
+            Ok(tmp)
+        })();
+        let tmp = match written {
+            Ok(t) => t,
+            Err(e) => {
+                std::fs::remove_dir_all(&new_dir).ok();
+                return Err(e);
+            }
+        };
+        // Swap the folders, then the manifest; put the old folder back if
+        // the swap fails.
+        let had_old = dir.exists();
+        if had_old {
+            if old_dir.exists() {
+                std::fs::remove_dir_all(&old_dir)?;
+            }
+            std::fs::rename(&dir, &old_dir)?;
         }
-        let mp = self.manifest_path(&ns, &tag);
-        std::fs::create_dir_all(mp.parent().unwrap())?;
-        let tmp = mp.with_extension("json.tmp");
-        std::fs::write(
-            &tmp,
-            serde_json::to_vec_pretty(m).map_err(|e| Error::Manifest(e.to_string()))?,
-        )?;
-        std::fs::rename(&tmp, &mp)?;
+        if let Err(e) = std::fs::rename(&new_dir, &dir) {
+            if had_old {
+                std::fs::rename(&old_dir, &dir).ok();
+            }
+            std::fs::remove_dir_all(&new_dir).ok();
+            std::fs::remove_file(&tmp).ok();
+            return Err(e.into());
+        }
+        std::fs::rename(&tmp, self.manifest_path(&ns, &tag))?;
+        if had_old {
+            std::fs::remove_dir_all(&old_dir).ok();
+        }
         self.model_of(m.clone())
     }
 
@@ -607,8 +732,14 @@ impl Store {
         })
     }
 
-    /// Every pulled model.
+    /// Every pulled model. A manifest this version can't read (say, one a
+    /// newer version wrote) is logged and left out, not an error.
     pub fn list(&self) -> Result<Vec<Model>, Error> {
+        self.scan(false)
+    }
+
+    /// `strict`: fail on a manifest that can't be read rather than skip it.
+    fn scan(&self, strict: bool) -> Result<Vec<Model>, Error> {
         let mut out = Vec::new();
         let mut stack = vec![self.root.join("manifests")];
         while let Some(d) = stack.pop() {
@@ -617,9 +748,20 @@ impl Store {
                 if p.is_dir() {
                     stack.push(p);
                 } else if p.extension().is_some_and(|x| x == "json") {
-                    let m: Manifest = serde_json::from_slice(&std::fs::read(&p)?)
-                        .map_err(|e| Error::Manifest(format!("{}: {e}", p.display())))?;
-                    out.push(self.model_of(m)?);
+                    let m = std::fs::read(&p)
+                        .map_err(Error::from)
+                        .and_then(|b| {
+                            serde_json::from_slice::<Manifest>(&b)
+                                .map_err(|e| Error::Manifest(e.to_string()))
+                        })
+                        .and_then(|m| self.model_of(m));
+                    match m {
+                        Ok(m) => out.push(m),
+                        Err(e) if strict => {
+                            return Err(Error::Manifest(format!("{}: {e}", p.display())));
+                        }
+                        Err(e) => eprintln!("{}: skipped: {e}", p.display()),
+                    }
                 }
             }
         }
@@ -649,8 +791,9 @@ impl Store {
     /// Delete blobs no manifest references. Partial downloads are kept so an
     /// interrupted pull can resume.
     pub fn gc(&self) -> Result<u64, Error> {
+        // strict: a blob an unreadable manifest uses must not look unused
         let used: std::collections::HashSet<String> = self
-            .list()?
+            .scan(true)?
             .into_iter()
             .flat_map(|m| m.manifest.files.into_iter().map(|f| f.sha256))
             .collect();
@@ -703,6 +846,56 @@ async fn hash_file(
         return Err(Error::Invalid(format!(
             "{}: read {done} bytes, expected {total} (did it change while adding?)",
             path.display()
+        )));
+    }
+    Ok((hex(&hasher.finalize()), done))
+}
+
+/// Same file, same length, same modification time.
+fn same_file_state(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    (a.dev(), a.ino(), a.len(), a.mtime(), a.mtime_nsec())
+        == (b.dev(), b.ino(), b.len(), b.mtime(), b.mtime_nsec())
+}
+
+/// Copy `src` to `dest`, hashing what is written. Returns its SHA-256 and size.
+async fn copy_hashed(
+    src: &Path,
+    dest: &Path,
+    name: &str,
+    progress: &mut (dyn FnMut(Progress) + Send),
+) -> Result<(String, u64), Error> {
+    let mut f = tokio::fs::File::open(src).await?;
+    let total = f.metadata().await?.len();
+    let mut out = tokio::fs::File::create(dest).await?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 4 << 20];
+    let mut done = 0u64;
+    progress(Progress {
+        file: name.into(),
+        done,
+        total,
+    });
+    loop {
+        let n = f.read(&mut buf).await?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        out.write_all(&buf[..n]).await?;
+        done += n as u64;
+        progress(Progress {
+            file: name.into(),
+            done,
+            total,
+        });
+    }
+    out.flush().await?;
+    out.sync_all().await?;
+    if done != total {
+        return Err(Error::Invalid(format!(
+            "{}: read {done} bytes, expected {total} (did it change while adding?)",
+            src.display()
         )));
     }
     Ok((hex(&hasher.finalize()), done))

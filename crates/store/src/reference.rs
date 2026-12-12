@@ -33,7 +33,8 @@ impl LocalRef {
     /// optional tag.
     pub fn new(name: &str, tag: Option<&str>) -> Result<LocalRef, ParseError> {
         let tag = tag.unwrap_or("latest");
-        if !valid_part(name) || !valid_part(tag) {
+        // a name ending in .gguf would read as a path (see ModelRef::parse)
+        if !valid_part(name) || !valid_part(tag) || name.ends_with(".gguf") {
             return Err(ParseError(format!(
                 "{}{name}:{tag}: names and tags may use letters, digits, - _ . only",
                 Self::PREFIX
@@ -131,16 +132,17 @@ impl ModelRef {
                 tag,
             }));
         }
+        // A path first: `local/m.gguf` is a file in a directory named local.
+        if s.ends_with(".gguf") || s.starts_with('/') || s.starts_with("./") || s.starts_with("../")
+        {
+            return Ok(ModelRef::Local(PathBuf::from(s)));
+        }
         if let Some(r) = s.strip_prefix(LocalRef::PREFIX) {
             let (name, tag) = match r.split_once(':') {
                 Some((n, t)) => (n, Some(t)),
                 None => (r, None),
             };
             return LocalRef::new(name, tag).map(ModelRef::Added);
-        }
-        if s.ends_with(".gguf") || s.starts_with('/') || s.starts_with("./") || s.starts_with("../")
-        {
-            return Ok(ModelRef::Local(PathBuf::from(s)));
         }
         if let Some(r) = crate::OciRef::parse(rest) {
             return Ok(ModelRef::Oci(r));
@@ -188,6 +190,12 @@ mod tests {
             "local/flint:latest"
         );
         assert!(ModelRef::parse("local/a/b").is_err());
+        // a relative path to a GGUF under a directory named local is a file
+        assert_eq!(
+            ModelRef::parse("local/m.gguf"),
+            Ok(ModelRef::Local("local/m.gguf".into()))
+        );
+        assert!(LocalRef::new("m.gguf", None).is_err());
         assert!(ModelRef::parse("local/x:").is_err());
         assert_eq!(
             ModelRef::parse("./m.gguf"),
