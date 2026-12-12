@@ -208,6 +208,33 @@ fn load_warnings() -> Vec<String> {
     out
 }
 
+/// GPUs with much less free memory than they have, before this worker
+/// allocates anything: other processes, the display or the driver hold it,
+/// and an automatic placement will quietly put more on the host or disk
+/// (issue #12). A GiB is allowed for the CUDA context and other small change.
+/// Integrated GPUs are left out: their memory is the host's RAM, which is
+/// always partly in use, so the warning would be noise. Only GPUs this load
+/// puts something on (`used`, by name) are reported: another GPU being full
+/// is nothing to this model.
+fn busy_gpu_warnings(devices: &[aie_llama::Device], used: &[String]) -> Vec<String> {
+    const SLACK: u64 = 1 << 30;
+    let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
+    devices
+        .iter()
+        .filter(|d| d.is_gpu && d.total > 0 && d.free.saturating_add(SLACK) < d.total)
+        .filter(|d| used.contains(&d.name))
+        .map(|d| {
+            format!(
+                "{}: {:.1} of {:.1} GiB free at load ({:.1} GiB already in use or reserved, by other processes or other models this engine has loaded)",
+                d.name,
+                gib(d.free),
+                gib(d.total),
+                gib(d.total - d.free)
+            )
+        })
+        .collect()
+}
+
 /// What a placement would need, without loading the model: the plan, and
 /// llama.cpp's own dry-run breakdown per device (the same numbers the load
 /// checks against). Nothing is pinned or allocated, so the daemon can ask
@@ -289,6 +316,19 @@ fn load(cfg: &Config) -> Result<Loaded, String> {
     // llama.cpp's own dry run: the authoritative check before allocating.
     let measured =
         aie_llama::fit::measure(&cfg.model, &opts, &context).map_err(|e| e.to_string())?;
+    // How much of each GPU others hold, sampled as late as it can be: after
+    // planning and the dry run (which free what they used), right before
+    // this worker allocates, so memory taken meanwhile is counted too.
+    // only the GPUs the dry run puts weights, cache or scratch on
+    let used: Vec<String> = measured
+        .iter()
+        .filter(|m| m.kind == "device" && m.model + m.context + m.compute > 0)
+        .map(|m| m.name.clone())
+        .collect();
+    let busy_gpus = busy_gpu_warnings(&aie_llama::devices(), &used);
+    for w in &busy_gpus {
+        eprintln!("warning: {w}");
+    }
     if matches!(cfg.placement, Placement::Intent { .. }) {
         let short: Vec<String> = measured
             .iter()
@@ -340,6 +380,7 @@ fn load(cfg: &Config) -> Result<Loaded, String> {
         .collect();
     let disk_tier_bytes = disk_ranges.iter().map(|r| r.1).sum();
     let mut warnings = load_warnings();
+    warnings.extend(busy_gpus);
 
     let ctx = Context::new(model.clone(), context.clone()).map_err(|e| e.to_string())?;
     // Measure where things landed; on several sockets, say what isn't where promised.
@@ -587,9 +628,16 @@ fn context_overflow(prompt_len: usize, n_ctx: u32) -> Option<Status> {
 
 /// Load, then serve on `socket` until the process is killed.
 pub async fn run(cfg: Config, socket: &Path) -> Result<(), String> {
+    // The worker's stderr is its log file (logs/<model>.log): keep
+    // llama.cpp's load lines there (buffer sizes per device, KV and compute
+    // buffers), not only when a load fails (issue #12).
+    aie_llama::log::set_echo_level(aie_llama::log::Level::Info);
     let loaded = tokio::task::spawn_blocking(move || load(&cfg))
         .await
         .map_err(|e| e.to_string())??;
+    // after the load, only what's worth a look: the log would otherwise grow
+    // with every request's routine lines
+    aie_llama::log::set_echo_level(aie_llama::log::Level::Warn);
     let _ = std::fs::remove_file(socket);
     let listener =
         tokio::net::UnixListener::bind(socket).map_err(|e| format!("{}: {e}", socket.display()))?;
@@ -622,6 +670,37 @@ pub async fn connect(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn dev(name: &str, gpu: bool, free_gib: f64, total_gib: f64) -> aie_llama::Device {
+        let b = |g: f64| (g * (1u64 << 30) as f64) as u64;
+        aie_llama::Device {
+            name: name.into(),
+            description: String::new(),
+            free: b(free_gib),
+            total: b(total_gib),
+            is_gpu: gpu,
+            pci_bus_id: None,
+        }
+    }
+
+    #[test]
+    fn warns_about_a_gpu_another_process_holds() {
+        let devices = [
+            dev("CPU", false, 1.0, 64.0),
+            dev("CUDA0", true, 5.7, 31.7),
+            dev("CUDA1", true, 31.2, 31.7),
+            dev("CUDA2", true, 2.0, 31.7),
+        ];
+        let used = ["CUDA0".to_string(), "CUDA1".to_string()];
+        let w = busy_gpu_warnings(&devices, &used);
+        // CUDA2 is full too, but this load puts nothing on it
+        assert_eq!(
+            w,
+            [
+                "CUDA0: 5.7 of 31.7 GiB free at load (26.0 GiB already in use or reserved, by other processes or other models this engine has loaded)"
+            ]
+        );
+    }
 
     #[test]
     fn a_prompt_must_leave_room_to_generate() {
