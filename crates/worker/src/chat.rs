@@ -332,6 +332,50 @@ fn template_messages(messages: &[Json]) -> Result<Vec<Json>, String> {
         .collect()
 }
 
+/// Transformers' `{% generation %}`/`{% endgeneration %}` mark the assistant
+/// tokens for training masks and do nothing when rendering. minijinja doesn't
+/// know them, so each becomes an `if true`/`endif` with the same whitespace
+/// control (`{%-`, `-%}`), which renders the same.
+fn neutralize_generation_tags(source: &str) -> String {
+    let mut out = String::with_capacity(source.len());
+    let mut rest = source;
+    while let Some(start) = rest.find("{%") {
+        out.push_str(&rest[..start]);
+        let tag = &rest[start..];
+        let Some(end) = tag.find("%}") else {
+            break;
+        };
+        let inner = &tag[2..end];
+        let open_dash = inner.starts_with('-');
+        let close_dash = inner.ends_with('-');
+        let body = inner.trim_start_matches('-').trim_end_matches('-').trim();
+        let replacement = match body {
+            "generation" => Some("if true"),
+            "endgeneration" => Some("endif"),
+            _ => None,
+        };
+        match replacement {
+            Some(r) => {
+                out.push_str("{%");
+                if open_dash {
+                    out.push('-');
+                }
+                out.push(' ');
+                out.push_str(r);
+                out.push(' ');
+                if close_dash {
+                    out.push('-');
+                }
+                out.push_str("%}");
+            }
+            None => out.push_str(&tag[..end + 2]),
+        }
+        rest = &tag[end + 2..];
+    }
+    out.push_str(rest);
+    out
+}
+
 impl Template {
     /// `source` is the Jinja template; `bos` and `eos` the text of the
     /// model's BOS and EOS tokens, which templates may print.
@@ -352,7 +396,7 @@ impl Template {
         // a template comes with the model, so bound what rendering it can
         // cost: instructions run (fuel) here, prompt size in `Capped`
         env.set_fuel(Some(MAX_TEMPLATE_FUEL));
-        env.add_template_owned(TEMPLATE, source.to_string())
+        env.add_template_owned(TEMPLATE, neutralize_generation_tags(source))
             .map_err(|e| format!("the chat template doesn't parse: {e}"))?;
         Ok(Template {
             env,
@@ -674,6 +718,22 @@ impl Parser {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn generation_tags_render_as_their_content() {
+        let src = "{%- for m in messages -%}{{- '<' -}}\n{%- generation -%}\n{{- m.content -}}\n{%- endgeneration -%}{{- '>' -}}{%- endfor -%}{% generation %}x{% endgeneration %}";
+        let t = Template::new(src, "", "").expect("parses");
+        let r = t
+            .render(&json!({"messages": [{"role": "user", "content": "hi"}]}))
+            .expect("renders");
+        assert_eq!(r.prompt, "<hi>x");
+    }
+
+    #[test]
+    fn other_tags_are_left_alone() {
+        let src = "{% if a %}{{ b }}{% endif %}{%- set generation_x = 1 -%}";
+        assert_eq!(neutralize_generation_tags(src), src);
+    }
 
     /// Qwen3's template, shortened to the parts that matter here.
     const QWEN: &str = r#"{%- if tools %}
