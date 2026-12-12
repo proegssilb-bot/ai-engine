@@ -103,7 +103,17 @@ async fn serve_load_chat_place() {
         .json()
         .await
         .unwrap();
-    assert_ne!(ver["version"], "0.0.0", "{ver}");
+    // exactly the ollama release whose API is served (0.8.0: before
+    // `think`), as a plain x.y.z that clients' version checks can parse
+    assert_eq!(ver["version"], "0.8.0", "{ver}");
+    let parts: Vec<u32> = ver["version"]
+        .as_str()
+        .unwrap()
+        .split('.')
+        .map(|p| p.parse().unwrap())
+        .collect();
+    assert_eq!(parts.len(), 3, "{ver}");
+    assert_eq!(ver["aie_version"], env!("CARGO_PKG_VERSION"), "{ver}");
 
     // OpenAI chat
     let (code, v) = post(

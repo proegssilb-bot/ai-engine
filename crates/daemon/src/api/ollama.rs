@@ -19,9 +19,10 @@ use std::time::{Duration, SystemTime};
 
 /// The ollama release whose API this compatibility layer targets. Clients
 /// compare `/api/version` against minimums of their own (Open WebUI refused
-/// old ollamas), so this is an ollama version, not ai-engine's. 0.9.0 added
-/// `think`, the newest request field handled here.
-pub const OLLAMA_API_VERSION: &str = "0.9.0";
+/// old ollamas), so this is an ollama version, not ai-engine's. It must not
+/// claim more than is served: 0.9.0 added `think`, which this API doesn't
+/// handle until #11, so this stays at 0.8.0 until thinking is [`SERVED`].
+pub const OLLAMA_API_VERSION: &str = "0.8.0";
 
 pub async fn version() -> Json<Value> {
     Json(json!({
@@ -37,6 +38,10 @@ pub fn file_type_name(ft: u64) -> Option<&'static str> {
         1 => "F16",
         2 => "Q4_0",
         3 => "Q4_1",
+        // legacy: Q4_1 with F16 output, and two formats llama.cpp dropped
+        4 => "Q4_1_F16",
+        5 => "Q4_2",
+        6 => "Q4_3",
         7 => "Q8_0",
         8 => "Q5_0",
         9 => "Q5_1",
@@ -595,6 +600,8 @@ mod tests {
         assert_eq!(file_type_name(35), Some("Q4_0_8_8"));
         // llama.h in vendor/llama.cpp: LLAMA_FTYPE_MOSTLY_F8_E4M3 = 42
         assert_eq!(file_type_name(42), Some("F8_E4M3"));
+        assert_eq!(file_type_name(4), Some("Q4_1_F16"));
+        assert_eq!(file_type_name(6), Some("Q4_3"));
         assert_eq!(file_type_name(1024), None);
         // a label the table doesn't know is not replaced by a guess
         let p = gguf("ftunknown", Some(999));
