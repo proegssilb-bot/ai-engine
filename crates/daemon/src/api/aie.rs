@@ -21,9 +21,12 @@ pub struct ModelQuery {
     model: String,
 }
 
+/// The anatomy of the model whose first (or only) file is `path`, with every
+/// file of a split model read (issue #8).
 fn anatomy(path: &std::path::Path) -> Result<Anatomy, ApiError> {
-    let g = aie_gguf::Gguf::open_header(path).map_err(|e| ApiError::internal(e.to_string()))?;
-    Anatomy::from_gguf(&g).map_err(|e| ApiError::internal(e.to_string()))
+    let shards =
+        aie_gguf::open_shards(path, false).map_err(|e| ApiError::internal(e.to_string()))?;
+    Anatomy::from_shards(&shards).map_err(|e| ApiError::internal(e.to_string()))
 }
 
 fn tier_key(t: &Tier) -> String {
@@ -72,6 +75,7 @@ pub async fn stats(st: State) -> Json<Value> {
         let mut s = live_stats(&w).await;
         if let Value::Object(m) = &mut s {
             m.insert("copy".into(), json!(w.copy));
+            m.insert("queued".into(), json!(w.queued()));
         }
         match out.get_mut(&w.name) {
             // list() gives a model's copies together, lowest first

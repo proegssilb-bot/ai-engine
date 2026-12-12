@@ -7,6 +7,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod chat;
 pub mod numa;
 /// llama.cpp's dry-run memory row, for callers of [`dry_run`].
 pub use aie_llama::fit::Measured;
@@ -250,8 +251,11 @@ struct Loaded {
     cache_owner: std::sync::Mutex<Option<u64>>,
     model: Arc<Model>,
     status: pb::StatusReply,
-    /// File ranges (offset, length) of weights on the disk tier.
-    disk_ranges: Vec<(u64, u64)>,
+    /// File ranges (offset, length) of weights on the disk tier, per file
+    /// of the model.
+    disk_ranges: Vec<(PathBuf, Vec<(u64, u64)>)>,
+    /// Every file of the model (several for a split GGUF).
+    model_files: Vec<PathBuf>,
     stats: std::sync::Mutex<Stats>,
     /// Where the host side was pinned (see [`numa`]), and the machine's sockets.
     host: numa::Applied,
@@ -259,6 +263,76 @@ struct Loaded {
     threads: i32,
     /// What llama.cpp allocated on the host for this context (KV cache, scratch).
     host_alloc: numa::HostAlloc,
+    /// The model's Jinja chat template, or why there's none usable.
+    template: Result<Arc<chat::Template>, String>,
+    /// Its named `tool_use` variant, if it has one: what a request offering
+    /// tools is rendered with (as llama.cpp's server does). Other named
+    /// variants (`rag`, say) aren't chosen by anything in a request.
+    tool_template: Option<Arc<chat::Template>>,
+    /// The BOS token's id, if the file names one.
+    bos: Option<aie_llama::Token>,
+}
+
+/// A chat template from a GGUF's metadata, with its BOS and EOS texts: the
+/// default (`tokenizer.chat_template`), or a named variant
+/// (`tokenizer.chat_template.NAME`).
+fn chat_template(g: &aie_gguf::Gguf, variant: Option<&str>) -> Result<Arc<chat::Template>, String> {
+    let key = match variant {
+        Some(name) => format!("tokenizer.chat_template.{name}"),
+        None => "tokenizer.chat_template".to_string(),
+    };
+    let source = g.get_str(&key).ok_or("the model has no chat template")?;
+    let tokens = g
+        .get("tokenizer.ggml.tokens")
+        .and_then(|v| v.as_array())
+        .unwrap_or_default();
+    let text = |key: &str| {
+        g.get_u64(key)
+            .and_then(|id| tokens.get(usize::try_from(id).ok()?))
+            .and_then(|t| t.as_str())
+            .unwrap_or("")
+            .to_string()
+    };
+    chat::Template::new(
+        source,
+        &text("tokenizer.ggml.bos_token_id"),
+        &text("tokenizer.ggml.eos_token_id"),
+    )
+    .map(Arc::new)
+}
+
+/// Render a chat template off the async runtime: a costly template can take
+/// seconds (up to its fuel cap), which would stall other RPCs on the thread.
+async fn render(t: Arc<chat::Template>, req: serde_json::Value) -> Result<chat::Rendered, Status> {
+    tokio::task::spawn_blocking(move || t.render(&req))
+        .await
+        .map_err(|e| Status::internal(format!("rendering the chat template: {e}")))?
+        .map_err(Status::invalid_argument)
+}
+
+/// Drop a doubled BOS at the start of a tokenized prompt.
+fn dedupe_bos(prompt: &mut Vec<aie_llama::Token>, bos: Option<aie_llama::Token>) {
+    if let Some(b) = bos
+        && prompt.len() >= 2
+        && prompt[0] == b
+        && prompt[1] == b
+    {
+        prompt.remove(0);
+    }
+}
+
+/// Streams a chat's parsed output as events.
+struct ChatStream {
+    parser: chat::Parser,
+}
+
+impl ChatStream {
+    fn events(outs: Vec<chat::Out>) -> impl Iterator<Item = Event> {
+        outs.into_iter().map(|o| match o {
+            chat::Out::Content(t) => Event::Text(t),
+            chat::Out::Reasoning(t) => Event::Reasoning(t),
+        })
+    }
 }
 
 #[derive(Default)]
@@ -292,6 +366,25 @@ fn load_warnings() -> Vec<String> {
     }
     out.dedup();
     out
+}
+
+/// The disk tier's weights as file ranges (offset, length), per file of the
+/// model: a tensor's offset is within its own file.
+fn disk_ranges(shards: &[aie_gguf::Shard], plan: &Plan) -> Vec<(PathBuf, Vec<(u64, u64)>)> {
+    shards
+        .iter()
+        .map(|s| {
+            let ranges = s
+                .gguf
+                .tensors
+                .iter()
+                .filter(|t| plan.tensors.get(&t.name) == Some(&aie_plan::Tier::Disk))
+                .map(|t| (s.gguf.file_offset(t), t.size))
+                .collect();
+            (s.path.clone(), ranges)
+        })
+        .filter(|(_, r): &(PathBuf, Vec<_>)| !r.is_empty())
+        .collect()
 }
 
 /// GPUs with much less free memory than they have, before this worker
@@ -332,8 +425,8 @@ pub struct DryRun {
 }
 
 pub fn dry_run(cfg: &Config) -> Result<DryRun, String> {
-    let gguf = aie_gguf::Gguf::open(&cfg.model).map_err(|e| e.to_string())?;
-    let anatomy = aie_anatomy::Anatomy::from_gguf(&gguf).map_err(|e| e.to_string())?;
+    let shards = aie_gguf::open_shards(&cfg.model, true).map_err(|e| e.to_string())?;
+    let anatomy = aie_anatomy::Anatomy::from_shards(&shards).map_err(|e| e.to_string())?;
     let topo = numa::Topology::read(Path::new("/"));
     let requested = match &cfg.placement {
         Placement::Intent { intent } => intent.host_node,
@@ -357,8 +450,10 @@ pub fn dry_run(cfg: &Config) -> Result<DryRun, String> {
 
 /// Load the model and check its placement. Blocking; run before serving.
 fn load(cfg: &Config) -> Result<Loaded, String> {
-    let gguf = aie_gguf::Gguf::open(&cfg.model).map_err(|e| e.to_string())?;
-    let anatomy = aie_anatomy::Anatomy::from_gguf(&gguf).map_err(|e| e.to_string())?;
+    // Every file of a split model: tensors in later files are placed and
+    // checked like the rest (issue #8).
+    let shards = aie_gguf::open_shards(&cfg.model, true).map_err(|e| e.to_string())?;
+    let anatomy = aie_anatomy::Anatomy::from_shards(&shards).map_err(|e| e.to_string())?;
     // Refuse a socket that doesn't exist before doing anything expensive.
     let root = Path::new("/");
     let topo = numa::Topology::read(root);
@@ -470,13 +565,11 @@ fn load(cfg: &Config) -> Result<Loaded, String> {
     let placement_json = serde_json::to_string(&report).map_err(|e| e.to_string())?;
     let plan_json = serde_json::to_string(&plan).map_err(|e| e.to_string())?;
 
-    let disk_ranges: Vec<(u64, u64)> = gguf
-        .tensors
-        .iter()
-        .filter(|t| plan.tensors.get(&t.name) == Some(&aie_plan::Tier::Disk))
-        .map(|t| (gguf.file_offset(t), t.size))
-        .collect();
-    let disk_tier_bytes = disk_ranges.iter().map(|r| r.1).sum();
+    let disk_ranges = disk_ranges(&shards, &plan);
+    let disk_tier_bytes = disk_ranges.iter().flat_map(|(_, r)| r).map(|r| r.1).sum();
+    let model_files: Vec<PathBuf> = shards.iter().map(|s| s.path.clone()).collect();
+    // the first file carries the model's metadata (tokenizer, chat template)
+    let meta = &shards.first().ok_or("the model has no files")?.gguf;
     let mut warnings = load_warnings();
     warnings.extend(busy_gpus);
 
@@ -505,7 +598,7 @@ fn load(cfg: &Config) -> Result<Loaded, String> {
     } else {
         serde_json::to_string(&live).map_err(|e| e.to_string())?
     };
-    let hr = numa::report(&topo, &host, threads, &cfg.model, host_alloc);
+    let hr = numa::report(&topo, &host, threads, &model_files, host_alloc);
     for p in &hr.problems {
         if !warnings.contains(p) {
             warnings.push(p.clone());
@@ -533,11 +626,17 @@ fn load(cfg: &Config) -> Result<Loaded, String> {
         model,
         status,
         disk_ranges,
+        model_files,
         stats: Default::default(),
         host,
         topo,
         threads,
         host_alloc,
+        template: chat_template(meta, None),
+        tool_template: chat_template(meta, Some("tool_use")).ok(),
+        bos: meta
+            .get_u64("tokenizer.ggml.bos_token_id")
+            .and_then(|id| aie_llama::Token::try_from(id).ok()),
     })
 }
 
@@ -580,11 +679,15 @@ impl Worker for Service {
             &self.0.topo,
             &self.0.host,
             self.0.threads,
-            self.0.model.path(),
+            &self.0.model_files,
             self.0.host_alloc,
         );
-        st.disk_tier_resident =
-            aie_llama::residency::resident_file_bytes(self.0.model.path(), &self.0.disk_ranges);
+        st.disk_tier_resident = self
+            .0
+            .disk_ranges
+            .iter()
+            .map(|(path, ranges)| aie_llama::residency::resident_file_bytes(path, ranges))
+            .sum();
         Ok(Response::new(st))
     }
 
@@ -608,23 +711,48 @@ impl Worker for Service {
     ) -> Result<Response<Self::GenerateStream>, Status> {
         let req = r.into_inner();
         let model = self.0.model.clone();
+        let mut chat: Option<ChatStream> = None;
         let text = match req.input {
             Some(Input::Prompt(p)) => p,
+            // plain role and content messages: the same path, without tools
             Some(Input::Chat(c)) => {
-                let msgs: Vec<(String, String)> = c
+                let messages: Vec<serde_json::Value> = c
                     .messages
                     .into_iter()
-                    .map(|m| (m.role, m.content))
+                    .map(|m| serde_json::json!({ "role": m.role, "content": m.content }))
                     .collect();
-                model
-                    .apply_chat_template(&msgs, true)
-                    .map_err(|e| Status::invalid_argument(e.to_string()))?
+                let t = self.0.template.clone().map_err(Status::invalid_argument)?;
+                let r = render(t, serde_json::json!({ "messages": messages })).await?;
+                chat = Some(ChatStream {
+                    parser: chat::Parser::new(&r),
+                });
+                r.prompt
+            }
+            Some(Input::ChatJson(j)) => {
+                let v: serde_json::Value = serde_json::from_str(&j)
+                    .map_err(|e| Status::invalid_argument(format!("chat request: {e}")))?;
+                let offers_tools = v["tools"].as_array().is_some_and(|t| !t.is_empty())
+                    && v["tool_choice"] != "none";
+                let t = match &self.0.tool_template {
+                    Some(t) if offers_tools => t.clone(),
+                    _ => self.0.template.clone().map_err(Status::invalid_argument)?,
+                };
+                let r = render(t, v).await?;
+                chat = Some(ChatStream {
+                    parser: chat::Parser::new(&r),
+                });
+                r.prompt
             }
             None => return Err(Status::invalid_argument("no prompt or chat given")),
         };
-        let prompt = model
+        let mut prompt = model
             .tokenize(&text, true)
             .map_err(|e| Status::invalid_argument(e.to_string()))?;
+        // A template that writes `{{ bos_token }}` (Llama 3, Gemma, Mistral)
+        // plus the tokenizer adding the model's BOS gives two: keep one.
+        if chat.is_some() {
+            dedupe_bos(&mut prompt, self.0.bos);
+        }
         // Refuse an oversized prompt here, before the stream starts, so the
         // daemon can answer with a client error instead of a stream that
         // fails (issue #13). Context::generate keeps its own check.
@@ -643,8 +771,13 @@ impl Worker for Service {
         let (tx, rx) = mpsc::channel(64);
         let loaded = self.0.clone();
         tokio::spawn(async move {
-            // One request at a time: wait for the context.
-            let mut ctx = loaded.ctx.clone().lock_owned().await;
+            // One request at a time: wait for the context. tokio's mutex is
+            // fair, so waiting requests run in the order they arrived (#19).
+            // One whose client hangs up while waiting leaves the queue.
+            let mut ctx = tokio::select! {
+                ctx = loaded.ctx.clone().lock_owned() => ctx,
+                _ = tx.closed() => return,
+            };
             let tx2 = tx.clone();
             let loaded2 = loaded.clone();
             let result = tokio::task::spawn_blocking(move || {
@@ -669,15 +802,36 @@ impl Worker for Service {
                     ctx.clear();
                 }
                 *lock() = cache_key;
+                let send = |e: Event| {
+                    tx2.blocking_send(Ok(pb::GenerateEvent { event: Some(e) }))
+                        .is_ok()
+                };
+                // Plain text streams as it comes; a chat's text goes through
+                // its parser, which says what is answer and what reasoning.
+                let emit = |chat: &mut Option<ChatStream>, out: String| -> bool {
+                    if out.is_empty() {
+                        return true;
+                    }
+                    match chat {
+                        None => send(Event::Text(out)),
+                        Some(c) => ChatStream::events(c.parser.feed(&out)).all(&send),
+                    }
+                };
                 let g = ctx.generate(&prompt, max, &sampling, |t| {
-                    let (out, hit) = scan.push(&utf8.push(&model.piece(t)));
-                    if !out.is_empty()
-                        && tx2
-                            .blocking_send(Ok(pb::GenerateEvent {
-                                event: Some(Event::Text(out)),
-                            }))
-                            .is_err()
-                    {
+                    // a chat's tags (<think>, <tool_call>) can be special
+                    // tokens: show those, and no other special token
+                    let mut piece = model.piece(t);
+                    if chat.is_some() && piece.is_empty() {
+                        let special = model.piece_special(t, true);
+                        if chat::TAGS
+                            .iter()
+                            .any(|tag| tag.as_bytes() == special.as_slice())
+                        {
+                            piece = special;
+                        }
+                    }
+                    let (out, hit) = scan.push(&utf8.push(&piece));
+                    if !emit(&mut chat, out) {
                         cancelled = true;
                         return false;
                     }
@@ -687,10 +841,18 @@ impl Worker for Service {
                 if !hit_stop && !cancelled {
                     let (rest, _) = scan.push(&utf8.finish());
                     let rest = rest + &scan.finish();
-                    if !rest.is_empty() {
-                        let _ = tx2.blocking_send(Ok(pb::GenerateEvent {
-                            event: Some(Event::Text(rest)),
-                        }));
+                    emit(&mut chat, rest);
+                }
+                if let Some(c) = chat.as_mut()
+                    && !cancelled
+                {
+                    let (outs, calls) = c.parser.finish();
+                    for e in ChatStream::events(outs) {
+                        send(e);
+                    }
+                    if !calls.is_empty() {
+                        let calls = serde_json::to_string(&calls).expect("tool calls serialize");
+                        send(Event::ToolCallsJson(calls));
                     }
                 }
                 let reason = match (g.stop, hit_stop, cancelled) {
@@ -795,6 +957,19 @@ fn reuses_cache(owner: Option<u64>, key: Option<u64>) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_doubled_bos_is_dropped() {
+        let mut p = vec![1, 1, 5];
+        super::dedupe_bos(&mut p, Some(1));
+        assert_eq!(p, [1, 5]);
+        let mut p = vec![1, 5];
+        super::dedupe_bos(&mut p, Some(1));
+        assert_eq!(p, [1, 5]);
+        let mut p = vec![1, 1];
+        super::dedupe_bos(&mut p, None);
+        assert_eq!(p, [1, 1]);
+    }
+
     use super::*;
     use aie_anatomy::{Anatomy, Part, Subsystem};
     use aie_plan::Tier;
@@ -917,6 +1092,43 @@ mod tests {
         };
         let (plan, _) = measured_plan(predicted, &report, &a);
         assert_eq!(plan.layer_home, vec![Tier::Gpu(0)]);
+    }
+
+    fn shard(path: &str, tensors: &[&str]) -> aie_gguf::Shard {
+        let mut w = aie_gguf::write::Writer::new();
+        for t in tensors {
+            w = w.tensor(*t, aie_gguf::GgmlType::F32, &[8]);
+        }
+        let gguf = aie_gguf::Gguf::from_reader(&w.header().unwrap()[..]).unwrap();
+        aie_gguf::Shard {
+            path: path.into(),
+            gguf,
+        }
+    }
+
+    #[test]
+    fn disk_ranges_are_per_file_of_a_split_model() {
+        let shards = [shard("/m-1.gguf", &["a", "b"]), shard("/m-2.gguf", &["c"])];
+        let plan = Plan {
+            layer_home: vec![],
+            tensors: [("a", Tier::Gpu(0)), ("b", Tier::Disk), ("c", Tier::Disk)]
+                .into_iter()
+                .map(|(n, t)| (n.to_string(), t))
+                .collect(),
+            n_ctx: 0,
+            expert_cache_bytes: 0,
+            allow_repack: false,
+            host_node: None,
+        };
+        let r = disk_ranges(&shards, &plan);
+        let off = |s: &aie_gguf::Shard, n: &str| s.gguf.file_offset(s.gguf.tensor(n).unwrap());
+        assert_eq!(
+            r,
+            [
+                (PathBuf::from("/m-1.gguf"), vec![(off(&shards[0], "b"), 32)]),
+                (PathBuf::from("/m-2.gguf"), vec![(off(&shards[1], "c"), 32)]),
+            ]
+        );
     }
 
     fn dev(name: &str, gpu: bool, free_gib: f64, total_gib: f64) -> aie_llama::Device {

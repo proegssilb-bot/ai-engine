@@ -1,6 +1,7 @@
 //! HTTP routes.
 
 pub mod aie;
+pub mod chat;
 pub mod ollama;
 pub mod openai;
 pub mod ui;
@@ -37,6 +38,7 @@ pub fn router(d: Arc<Daemon>) -> Router {
         )
         .route("/api/aie/placement/check", post(aie::check_edits))
         .route("/api/aie/placement/apply", post(aie::apply_edits))
+        .route("/api/aie/add", post(ollama::add))
         .route("/api/aie/machine", get(aie::machine))
         .route("/api/aie/stats", get(aie::stats))
         // web UI
