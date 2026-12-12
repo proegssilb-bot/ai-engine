@@ -202,6 +202,46 @@ async fn serve_load_chat_place() {
     })).await;
     assert_eq!(code, 200, "{v}");
 
+    // Requests to a busy copy wait their turn, and ps says how many (#19).
+    let slow = json!({ "model": MODEL, "prompt": "Count to one hundred.", "stream": false,
+        "options": { "num_predict": 64, "temperature": 0 } });
+    let jobs: Vec<_> = (0..2)
+        .map(|_| {
+            let (c, base, body) = (c.clone(), base.clone(), slow.clone());
+            tokio::spawn(async move { post(&c, &base, "/api/generate", body).await })
+        })
+        .collect();
+    let mut seen = 0;
+    for _ in 0..200 {
+        let ps: Value = c
+            .get(format!("{base}/api/ps"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        seen = seen.max(ps["models"][0]["queued"].as_u64().unwrap_or(0));
+        if seen > 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(seen, 1, "the second request never showed as queued");
+    for j in jobs {
+        let (code, v) = j.await.unwrap();
+        assert_eq!(code, 200, "{v}");
+    }
+    let ps: Value = c
+        .get(format!("{base}/api/ps"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ps["models"][0]["queued"], 0, "{ps}");
+
     // placement: auto, verified
     let p: Value = c
         .get(format!("{base}/api/aie/placement?model={MODEL}"))
