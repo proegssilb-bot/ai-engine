@@ -485,6 +485,20 @@ impl Store {
                     Error::Invalid(format!("{}: not a usable GGUF: {e}", first.display()))
                 })?
         };
+        // the same tensor in two parts is a model nothing can load: refuse it
+        // before anything is placed
+        let mut seen = std::collections::HashSet::new();
+        if let Some(t) = shards
+            .iter()
+            .flat_map(|s| &s.gguf.tensors)
+            .find(|t| !seen.insert(t.name.as_str()))
+        {
+            return Err(Error::Invalid(format!(
+                "{}: tensor {} is in more than one part",
+                first.display(),
+                t.name
+            )));
+        }
         let replacing = self.get(&ModelRef::Added(r.clone()))?.is_some();
         let mut created = Vec::new();
         let mut files = Vec::new();
@@ -508,6 +522,21 @@ impl Store {
                         .await
                 }
                 Err(e) => Err(Error::NotFound(format!("{}: {e}", s.path.display()))),
+            };
+            // what was placed must be the file that was validated: a source
+            // changed in between could hash cleanly and still not be it
+            let placed = match placed {
+                Ok((sha, size)) => {
+                    let blob = self.blob_path(&sha);
+                    match tokio::task::spawn_blocking(move || aie_gguf::Gguf::open(&blob)).await {
+                        Ok(Ok(g)) if same_gguf(&g, &s.gguf) => Ok((sha, size)),
+                        _ => Err(Error::Invalid(format!(
+                            "{}: changed while it was being added; try again",
+                            s.path.display()
+                        ))),
+                    }
+                }
+                Err(e) => Err(e),
             };
             let (sha256, size) = match placed {
                 Ok(x) => x,
@@ -549,8 +578,11 @@ impl Store {
             }
         };
         if replacing {
-            // blobs only the replaced files used
-            self.gc()?;
+            // blobs only the replaced files used. The add itself is done:
+            // a failure here only leaves unused blobs for a later collection.
+            if let Err(e) = self.gc() {
+                eprintln!("adding {}: removing unused blobs: {e}", m.name);
+            }
         }
         Ok(model)
     }
@@ -576,10 +608,12 @@ impl Store {
         };
         let blobs = self.root.join("blobs/sha256");
         std::fs::create_dir_all(&blobs)?;
+        // unique to this file of this add, even with adds running at once
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let temp = blobs.join(format!(
             "add-{}-{}.partial",
             std::process::id(),
-            created.len()
+            SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
         if mode == AddMode::Copy {
             // A copy of its own, even if the blob exists as a link to src.
@@ -692,7 +726,16 @@ impl Store {
             std::fs::remove_file(&tmp).ok();
             return Err(e.into());
         }
-        std::fs::rename(&tmp, self.manifest_path(&ns, &tag))?;
+        if let Err(e) = std::fs::rename(&tmp, self.manifest_path(&ns, &tag)) {
+            // put the old folder back with the old manifest, which is
+            // still in place
+            std::fs::remove_dir_all(&dir).ok();
+            if had_old {
+                std::fs::rename(&old_dir, &dir).ok();
+            }
+            std::fs::remove_file(&tmp).ok();
+            return Err(e.into());
+        }
         if had_old {
             std::fs::remove_dir_all(&old_dir).ok();
         }
@@ -851,6 +894,12 @@ async fn hash_file(
     Ok((hex(&hasher.finalize()), done))
 }
 
+/// Whether two GGUF headers describe the same model file: the same
+/// metadata, tensor table and data offset.
+fn same_gguf(a: &aie_gguf::Gguf, b: &aie_gguf::Gguf) -> bool {
+    a.metadata == b.metadata && a.tensors == b.tensors && a.data_offset == b.data_offset
+}
+
 /// Same file, same length, same modification time.
 fn same_file_state(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
     use std::os::unix::fs::MetadataExt;
@@ -867,7 +916,12 @@ async fn copy_hashed(
 ) -> Result<(String, u64), Error> {
     let mut f = tokio::fs::File::open(src).await?;
     let total = f.metadata().await?.len();
-    let mut out = tokio::fs::File::create(dest).await?;
+    // never over an existing file: the name is this add's alone
+    let mut out = tokio::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(dest)
+        .await?;
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; 4 << 20];
     let mut done = 0u64;

@@ -152,6 +152,14 @@ async fn refuses_what_isnt_a_whole_gguf() {
         .unwrap_err()
         .to_string();
     assert!(e.contains("part 2 of 2"), "{e}");
+    // Both parts with the same tensor: nothing could load it.
+    gguf(&d.0.join("m-00002-of-00002.gguf"), Some((2, 1)), "a");
+    let e = store
+        .add(&first, &added("x"), AddMode::LinkOrCopy, &mut |_| {})
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("more than one part"), "{e}");
     let missing = store
         .add(
             &d.0.join("nope.gguf"),

@@ -265,8 +265,13 @@ async fn add(
     copy: bool,
     store: Option<String>,
 ) -> Result<(), String> {
-    // The daemon reads the file, so send it an absolute path.
-    let abs = std::fs::canonicalize(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    // The daemon reads the file, so send it an absolute path; not resolved
+    // through symlinks, so a split model's other parts are found beside the
+    // path as given.
+    let abs = std::path::absolute(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if !abs.is_file() {
+        return Err(format!("{}: not a file", path.display()));
+    }
     let name = name.unwrap_or_else(|| default_add_name(&abs));
     let body = json!({ "path": abs, "name": name, "copy": copy, "store": store, "stream": true });
     progress_call(host, "/api/aie/add", body).await

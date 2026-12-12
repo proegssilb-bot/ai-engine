@@ -50,7 +50,9 @@ fn split_keys(g: &Gguf, path: &Path) -> Result<(u64, u64), Error> {
     let bad = |what: String| Error::Malformed(format!("{}: {what}", path.display()));
     match (count, no) {
         (None, None) => Ok((1, 0)),
-        (Some(Some(c)), None) if c <= 1 => Ok((1, 0)),
+        // a count of 1 without a part number is a whole model; 0 is
+        // nothing a real file says
+        (Some(Some(1)), None) => Ok((1, 0)),
         (Some(Some(c)), Some(Some(n))) if c >= 1 && n < c => Ok((c, n)),
         (count, no) => Err(bad(format!(
             "unusable split keys ({SPLIT_COUNT} {count:?}, {SPLIT_NO} {no:?})"
@@ -123,7 +125,7 @@ pub fn open_shards(first: &Path, check_len: bool) -> Result<Vec<Shard>, Error> {
                 "{} should be part {} of {count}, but says it is part {} of {}",
                 p.display(),
                 i + 1,
-                keys.1 + 1,
+                keys.1.saturating_add(1),
                 keys.0
             )));
         }
@@ -152,5 +154,26 @@ mod tests {
         assert_eq!(part_paths(Path::new("/m/x-00002-of-00002.gguf"), 2), None);
         assert_eq!(part_paths(Path::new("/m/x-00001-of-00003.gguf"), 2), None);
         assert_eq!(part_paths(Path::new("/m/x.gguf"), 2), None);
+    }
+
+    #[test]
+    fn split_keys_must_describe_a_real_split() {
+        use crate::write::Writer;
+        let dir = std::env::temp_dir().join(format!("aie-split-keys-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("m.gguf");
+        let keys = |w: Writer| {
+            w.write_header_file(&p).unwrap();
+            split_keys(&Gguf::open_header(&p).unwrap(), &p)
+        };
+        assert_eq!(keys(Writer::new()).unwrap(), (1, 0));
+        assert_eq!(
+            keys(Writer::new().kv(SPLIT_COUNT, crate::Value::U16(1))).unwrap(),
+            (1, 0)
+        );
+        // a count of 0 is no split, and not a whole model either
+        assert!(keys(Writer::new().kv(SPLIT_COUNT, crate::Value::U16(0))).is_err());
+        assert!(keys(Writer::new().kv(SPLIT_NO, crate::Value::U16(0))).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

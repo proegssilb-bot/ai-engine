@@ -497,19 +497,6 @@ pub async fn add(st: State, Body(r): Body<AddReq>) -> Result<Response, ApiError>
             .map_err(ApiError::bad_request)?
             .root()
             .to_path_buf();
-    // Requests find the first store that has a name; adding it to another
-    // would leave the new files unreachable.
-    if let Some(holder) =
-        st.0.stores
-            .holder(&ModelRef::Added(target.clone()))
-            .map_err(|e| ApiError::internal(e.to_string()))?
-        && holder != into
-    {
-        return Err(ApiError::bad_request(format!(
-            "{target} is already in the store at {}; add it there, or remove it first",
-            holder.display()
-        )));
-    }
     let mode = if r.copy {
         aie_store::AddMode::Copy
     } else {
@@ -520,6 +507,22 @@ pub async fn add(st: State, Body(r): Body<AddReq>) -> Result<Response, ApiError>
     let store = r.store.clone();
     tokio::spawn(async move {
         let _one = d.pulling.lock().await;
+        // Requests find the first store that has a name; adding it to
+        // another would leave the new files unreachable. Checked under the
+        // lock, so two adds of one name can't both pass it.
+        let held = d.stores.holder(&ModelRef::Added(target.clone()));
+        let refused = match held {
+            Err(e) => Some(e.to_string()),
+            Ok(Some(holder)) if holder != into => Some(format!(
+                "{target} is already in the store at {}; add it there, or remove it first",
+                holder.display()
+            )),
+            Ok(_) => None,
+        };
+        if let Some(e) = refused {
+            let _ = tx.send(json!({ "error": e })).await;
+            return;
+        }
         let tx2 = tx.clone();
         let mut last = std::time::Instant::now() - Duration::from_secs(1);
         let mut progress = |p: aie_store::Progress| {
@@ -562,17 +565,18 @@ pub async fn add(st: State, Body(r): Body<AddReq>) -> Result<Response, ApiError>
 }
 
 pub async fn delete(st: State, Body(r): Body<ModelReq>) -> Result<Response, ApiError> {
+    // Not while a pull or add is between placing blobs and committing its
+    // manifest: removal's garbage collection would take those blobs. Taken
+    // first, so the unload below is the last thing before the removal.
+    let _one = st.0.pulling.lock().await;
     let res = st.0.resolve(&r.model)?;
-    st.0.workers.unload(&res.name).await;
     let target = ModelRef::parse(&res.name).map_err(|e| ApiError::bad_request(e.to_string()))?;
     if matches!(target, ModelRef::Local(_)) {
         return Err(ApiError::bad_request(
             "local files aren't deleted; remove them yourself",
         ));
     }
-    // Not while a pull or add is between placing blobs and committing its
-    // manifest: removal's garbage collection would take those blobs.
-    let _one = st.0.pulling.lock().await;
+    st.0.workers.unload(&res.name).await;
     st.0.stores
         .remove(&target)
         .map_err(|e| ApiError::internal(e.to_string()))?;
