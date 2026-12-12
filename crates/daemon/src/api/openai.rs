@@ -15,9 +15,8 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// OpenAI-style error body.
-fn err(e: ApiError) -> Response {
-    let code = StatusCode::from_u16(e.0).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+/// OpenAI-style error body: `{"error": {"message", "type", "code"}}`.
+fn error_body(e: &ApiError) -> Value {
     let kind = if e.0 == 404 {
         "not_found_error"
     } else if e.0 < 500 {
@@ -25,11 +24,12 @@ fn err(e: ApiError) -> Response {
     } else {
         "server_error"
     };
-    (
-        code,
-        Json(json!({ "error": { "message": e.1, "type": kind } })),
-    )
-        .into_response()
+    json!({ "error": { "message": e.1, "type": kind, "code": e.2 } })
+}
+
+fn err(e: ApiError) -> Response {
+    let code = StatusCode::from_u16(e.0).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    (code, Json(error_body(&e))).into_response()
 }
 
 fn now() -> u64 {
@@ -194,7 +194,7 @@ async fn respond(
                     }
                     None => {}
                 },
-                Err(e) => out.push(json!({ "error": { "message": e.1, "type": "server_error" } })),
+                Err(e) => out.push(error_body(&e)),
             }
             futures_util::stream::iter(out)
         });
@@ -234,4 +234,35 @@ fn rand_suffix() -> u64 {
     let mut h = std::collections::hash_map::RandomState::new().build_hasher();
     h.write_u64(now());
     h.finish()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn context_overflow_is_an_invalid_request_with_openais_code() {
+        let e = ApiError::from_worker(&tonic::Status::out_of_range(
+            "prompt is 9 tokens, context is 8",
+        ));
+        assert_eq!(e.0, 400);
+        assert_eq!(
+            error_body(&e),
+            json!({ "error": {
+                "message": "prompt is 9 tokens, context is 8",
+                "type": "invalid_request_error",
+                "code": "context_length_exceeded",
+            } })
+        );
+    }
+
+    #[test]
+    fn other_worker_errors_keep_their_kind() {
+        let bad = ApiError::from_worker(&tonic::Status::invalid_argument("bad template"));
+        assert_eq!((bad.0, bad.2), (400, None));
+        let internal = ApiError::from_worker(&tonic::Status::internal("decode failed"));
+        assert_eq!(internal.0, 500);
+        assert_eq!(error_body(&internal)["error"]["type"], "server_error");
+        assert_eq!(error_body(&internal)["error"]["code"], Value::Null);
+    }
 }
