@@ -254,6 +254,37 @@ fn llama_cpp_fit_runs_and_resolves_to_a_plan() {
     assert!(f.settings.n_ctx >= 512);
 }
 
+/// A hybrid model's KV estimate against what llama.cpp allocates (issue #9).
+/// LFM2-350M has attention K/V in 6 of its 16 layers and a short-convolution
+/// state in the other 10. Uses `AIE_TEST_HYBRID_MODEL`, defaulting to
+/// LFM2-350M Q8_0 pulled into ~/aie-store; skips if the file isn't there.
+#[test]
+fn hybrid_kv_estimate_matches_llama_cpp() {
+    let path = std::env::var_os("AIE_TEST_HYBRID_MODEL")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            PathBuf::from(std::env::var("HOME").unwrap())
+                .join("aie-store/models/hf.co/LiquidAI/LFM2-350M-GGUF/Q8_0/LFM2-350M-Q8_0.gguf")
+        });
+    if !path.exists() {
+        eprintln!("skipping: no hybrid test model at {}", path.display());
+        return;
+    }
+    let a = Anatomy::from_gguf(&Gguf::open(&path).unwrap()).unwrap();
+    let kv = a.kv.unwrap();
+    assert!(kv.layers < a.layers, "{kv:?}");
+    let ctx = params();
+    let estimate: u64 = (0..a.layers)
+        .map(|l| a.kv_bytes(l, u64::from(ctx.n_ctx), 2) + a.recurrent_bytes(l))
+        .sum();
+    let measured: u64 = aie_llama::fit::measure(&path, &LoadOptions::cpu(), &ctx)
+        .unwrap()
+        .iter()
+        .map(|m| m.context)
+        .sum();
+    assert_eq!(estimate, measured);
+}
+
 #[test]
 fn a_prompt_that_continues_the_last_reuses_its_cache() {
     let Some(path) = model_path() else { return };

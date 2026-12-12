@@ -62,13 +62,17 @@ impl Default for Overheads {
 pub struct Need {
     pub weights: u64,
     pub kv_cache: u64,
+    /// A hybrid model's recurrent state (one sequence), kept apart from the
+    /// KV cache it would otherwise look like.
+    #[serde(default)]
+    pub recurrent_state: u64,
     pub expert_cache: u64,
     pub overhead: u64,
 }
 
 impl Need {
     pub fn total(&self) -> u64 {
-        self.weights + self.kv_cache + self.expert_cache + self.overhead
+        self.weights + self.kv_cache + self.recurrent_state + self.expert_cache + self.overhead
     }
 }
 
@@ -104,9 +108,14 @@ impl fmt::Display for Report {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let m = |b: u64| b as f64 / MIB as f64;
         for d in &self.devices {
+            let state = if d.need.recurrent_state > 0 {
+                format!(", recurrent state {:.0}", m(d.need.recurrent_state))
+            } else {
+                String::new()
+            };
             writeln!(
                 f,
-                "{:<8} {:>9.0} MiB needed of {:>9.0} free (weights {:.0}, KV {:.0}, expert cache {:.0}, overhead {:.0}){}",
+                "{:<8} {:>9.0} MiB needed of {:>9.0} free (weights {:.0}, KV {:.0}{state}, expert cache {:.0}, overhead {:.0}){}",
                 d.name,
                 m(d.need.total()),
                 m(d.free),
@@ -154,13 +163,15 @@ pub fn check(a: &Anatomy, plan: &Plan, machine: &Machine, o: &Overheads) -> Repo
         add(t, p.bytes, |n| &mut n.weights);
     }
 
-    // KV cache lives with each layer's home; a RAM-homed layer keeps it in RAM.
-    if let Some(kv) = a.kv {
-        let per_layer =
-            kv.bytes_per_token(o.kv_elem_bytes) / u64::from(kv.layers.max(1)) * plan.n_ctx;
-        for &home in &plan.layer_home {
-            add(home, per_layer, |n| &mut n.kv_cache);
-        }
+    // KV cache lives with each layer's home; a RAM-homed layer keeps it in
+    // RAM. Only layers with attention K/V have one: a hybrid model's other
+    // layers keep a small fixed-size recurrent state instead (one sequence).
+    for (l, &home) in plan.layer_home.iter().enumerate() {
+        let l = l as u32;
+        add(home, a.kv_bytes(l, plan.n_ctx, o.kv_elem_bytes), |n| {
+            &mut n.kv_cache
+        });
+        add(home, a.recurrent_bytes(l), |n| &mut n.recurrent_state);
     }
 
     // llama.cpp's expert cache (see `expert_cache_split`).

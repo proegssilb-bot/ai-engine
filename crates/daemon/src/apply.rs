@@ -245,6 +245,8 @@ mod tests {
             context_train: None,
             moe: None,
             kv: None,
+            kv_heads_by_layer: vec![],
+            recurrent: None,
             parts: vec![
                 part("blk.0.attn_q.weight", Some(0), 100),
                 part("blk.1.attn_q.weight", Some(1), 50),
