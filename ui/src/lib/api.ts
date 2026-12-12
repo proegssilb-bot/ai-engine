@@ -145,6 +145,10 @@ export interface Placement {
     supported: boolean
     layers: number
     moe: { experts: number; experts_used: number } | null
+    /** KV cache shape; `layers` counts only layers with attention K/V */
+    kv: { layers: number; kv_heads: number; key_len: number; value_len: number } | null
+    /** hybrid models: fixed-size state of the layers without a KV cache, per sequence */
+    recurrent: { layers: number; bytes_per_layer: number } | null
     bytes: number
     subsystems: Record<string, number>
   }

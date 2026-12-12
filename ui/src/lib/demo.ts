@@ -169,6 +169,8 @@ const placement = (model: string, arch: string, layers: number, bytes: number, s
     supported: true,
     layers,
     moe: moe ? { experts: 256, experts_used: 8 } : null,
+    kv: null,
+    recurrent: null,
     bytes: g(bytes),
     subsystems: Object.fromEntries(Object.entries(subs).map(([k, v]) => [k, g(v)])),
   },
