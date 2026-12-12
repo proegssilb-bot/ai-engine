@@ -565,6 +565,8 @@ fn load(cfg: &Config) -> Result<Loaded, String> {
     let disk_ranges = disk_ranges(&shards, &plan);
     let disk_tier_bytes = disk_ranges.iter().flat_map(|(_, r)| r).map(|r| r.1).sum();
     let model_files: Vec<PathBuf> = shards.iter().map(|s| s.path.clone()).collect();
+    // the first file carries the model's metadata (tokenizer, chat template)
+    let meta = &shards.first().ok_or("the model has no files")?.gguf;
     let mut warnings = load_warnings();
     warnings.extend(busy_gpus);
 
@@ -626,9 +628,9 @@ fn load(cfg: &Config) -> Result<Loaded, String> {
         topo,
         threads,
         host_alloc,
-        template: chat_template(&gguf, None),
-        tool_template: chat_template(&gguf, Some("tool_use")).ok(),
-        bos: gguf
+        template: chat_template(meta, None),
+        tool_template: chat_template(meta, Some("tool_use")).ok(),
+        bos: meta
             .get_u64("tokenizer.ggml.bos_token_id")
             .and_then(|id| aie_llama::Token::try_from(id).ok()),
     })
