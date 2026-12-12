@@ -61,6 +61,10 @@ pub struct Template {
     env: Environment<'static>,
     bos: String,
     eos: String,
+    /// Whether the template has an "off" reasoning effort (Qwen 4): then
+    /// thinking off is passed as `reasoning_effort: "off"` too. Templates
+    /// whose efforts are only levels (gpt-oss) never get "off".
+    effort_off: bool,
 }
 
 /// A rendered conversation.
@@ -332,6 +336,50 @@ fn template_messages(messages: &[Json]) -> Result<Vec<Json>, String> {
         .collect()
 }
 
+/// Transformers' `{% generation %}`/`{% endgeneration %}` mark the assistant
+/// tokens for training masks and do nothing when rendering. minijinja doesn't
+/// know them, so each becomes an `if true`/`endif` with the same whitespace
+/// control (`{%-`, `-%}`), which renders the same.
+fn neutralize_generation_tags(source: &str) -> String {
+    let mut out = String::with_capacity(source.len());
+    let mut rest = source;
+    while let Some(start) = rest.find("{%") {
+        out.push_str(&rest[..start]);
+        let tag = &rest[start..];
+        let Some(end) = tag.find("%}") else {
+            break;
+        };
+        let inner = &tag[2..end];
+        let open_dash = inner.starts_with('-');
+        let close_dash = inner.ends_with('-');
+        let body = inner.trim_start_matches('-').trim_end_matches('-').trim();
+        let replacement = match body {
+            "generation" => Some("if true"),
+            "endgeneration" => Some("endif"),
+            _ => None,
+        };
+        match replacement {
+            Some(r) => {
+                out.push_str("{%");
+                if open_dash {
+                    out.push('-');
+                }
+                out.push(' ');
+                out.push_str(r);
+                out.push(' ');
+                if close_dash {
+                    out.push('-');
+                }
+                out.push_str("%}");
+            }
+            None => out.push_str(&tag[..end + 2]),
+        }
+        rest = &tag[end + 2..];
+    }
+    out.push_str(rest);
+    out
+}
+
 impl Template {
     /// `source` is the Jinja template; `bos` and `eos` the text of the
     /// model's BOS and EOS tokens, which templates may print.
@@ -352,12 +400,15 @@ impl Template {
         // a template comes with the model, so bound what rendering it can
         // cost: instructions run (fuel) here, prompt size in `Capped`
         env.set_fuel(Some(MAX_TEMPLATE_FUEL));
-        env.add_template_owned(TEMPLATE, source.to_string())
+        env.add_template_owned(TEMPLATE, neutralize_generation_tags(source))
             .map_err(|e| format!("the chat template doesn't parse: {e}"))?;
+        let effort_off = source.contains("reasoning_effort")
+            && (source.contains("'off'") || source.contains("\"off\""));
         Ok(Template {
             env,
             bos: bos.into(),
             eos: eos.into(),
+            effort_off,
         })
     }
 
@@ -402,15 +453,35 @@ impl Template {
         ctx.insert("add_generation_prompt".into(), json!(true));
         ctx.insert("bos_token".into(), json!(self.bos));
         ctx.insert("eos_token".into(), json!(self.eos));
-        // "none"/"off" mean no thinking (llama-server does the same)
-        let effort = req.get("reasoning_effort").and_then(Json::as_str);
-        if matches!(effort, Some("none" | "off")) {
+        // Thinking, from the request or its `chat_template_kwargs` (already
+        // in ctx): an explicit `enable_thinking` decides; otherwise a
+        // "none"/"off" effort turns it off (as llama-server does).
+        let top = |k: &str| req.get(k).filter(|v| !v.is_null()).cloned();
+        let enable = top("enable_thinking")
+            .or_else(|| ctx.get("enable_thinking").cloned())
+            .and_then(|v| v.as_bool());
+        let effort = top("reasoning_effort")
+            .or_else(|| ctx.get("reasoning_effort").cloned())
+            .and_then(|v| v.as_str().map(str::to_string));
+        let off = match enable {
+            Some(b) => !b,
+            None => matches!(effort.as_deref(), Some("none" | "off")),
+        };
+        ctx.remove("reasoning_effort");
+        if off {
+            // said both ways templates read it, where the template has an
+            // "off" effort (Qwen 4); others keep their own default effort
             ctx.insert("enable_thinking".into(), json!(false));
-        } else if let Some(e) = effort {
-            ctx.insert("reasoning_effort".into(), json!(e));
-        }
-        if let Some(b) = req.get("enable_thinking").and_then(Json::as_bool) {
-            ctx.insert("enable_thinking".into(), json!(b));
+            if self.effort_off {
+                ctx.insert("reasoning_effort".into(), json!("off"));
+            }
+        } else {
+            if let Some(e) = effort.filter(|e| !matches!(e.as_str(), "none" | "off")) {
+                ctx.insert("reasoning_effort".into(), json!(e));
+            }
+            if let Some(b) = enable {
+                ctx.insert("enable_thinking".into(), json!(b));
+            }
         }
         let t = self.env.get_template(TEMPLATE).map_err(|e| e.to_string())?;
         let mut out = Capped(Vec::new(), false);
@@ -675,6 +746,22 @@ impl Parser {
 mod tests {
     use super::*;
 
+    #[test]
+    fn generation_tags_render_as_their_content() {
+        let src = "{%- for m in messages -%}{{- '<' -}}\n{%- generation -%}\n{{- m.content -}}\n{%- endgeneration -%}{{- '>' -}}{%- endfor -%}{% generation %}x{% endgeneration %}";
+        let t = Template::new(src, "", "").expect("parses");
+        let r = t
+            .render(&json!({"messages": [{"role": "user", "content": "hi"}]}))
+            .expect("renders");
+        assert_eq!(r.prompt, "<hi>x");
+    }
+
+    #[test]
+    fn other_tags_are_left_alone() {
+        let src = "{% if a %}{{ b }}{% endif %}{%- set generation_x = 1 -%}";
+        assert_eq!(neutralize_generation_tags(src), src);
+    }
+
     /// Qwen3's template, shortened to the parts that matter here.
     const QWEN: &str = r#"{%- if tools %}
     {{- '<|im_start|>system\n# Tools\n<tools>' }}
@@ -754,6 +841,49 @@ mod tests {
         assert!(r.prompt.contains("<think>\n\n</think>"), "{}", r.prompt);
         // the block is closed, so the output starts as the answer
         assert!(!r.thinking_open);
+    }
+
+    #[test]
+    fn thinking_off_reaches_templates_that_read_the_effort() {
+        // a Qwen 4 style template: effort levels, "off" for none
+        let src =
+            "{% if reasoning_effort == 'off' %}OFF{% else %}{{ reasoning_effort }}{% endif %}";
+        let t = Template::new(src, "", "").unwrap();
+        let msgs = json!([{ "role": "user", "content": "hi" }]);
+        for off in [
+            json!({ "messages": msgs, "reasoning_effort": "none" }),
+            json!({ "messages": msgs, "reasoning_effort": "off" }),
+            json!({ "messages": msgs, "enable_thinking": false }),
+            // an explicit switch decides over an effort level
+            json!({ "messages": msgs, "enable_thinking": false, "reasoning_effort": "high" }),
+            // the llama-server way, through the kwargs
+            json!({ "messages": msgs, "chat_template_kwargs": { "enable_thinking": false } }),
+            json!({ "messages": msgs, "chat_template_kwargs": { "reasoning_effort": "none" } }),
+        ] {
+            assert_eq!(t.render(&off).unwrap().prompt, "OFF", "{off}");
+        }
+        let r = t
+            .render(&json!({ "messages": msgs, "reasoning_effort": "xhigh" }))
+            .unwrap();
+        assert_eq!(r.prompt, "xhigh");
+        // enable_thinking true still wins over an effort of none
+        let r = t
+            .render(
+                &json!({ "messages": msgs, "enable_thinking": true, "reasoning_effort": "none" }),
+            )
+            .unwrap();
+        assert_eq!(r.prompt, "");
+        // a template whose efforts are only levels keeps its own default
+        let levels = Template::new(
+            "Reasoning: {{ reasoning_effort | default('medium') }}",
+            "",
+            "",
+        )
+        .unwrap();
+        let r = levels
+            .render(&json!({ "messages": msgs, "reasoning_effort": "none" }))
+            .unwrap();
+        assert_eq!(r.prompt, "Reasoning: medium");
     }
 
     #[test]

@@ -269,6 +269,63 @@ fn hybrid_counts_kv_only_in_attention_layers() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A multi-token-prediction head after the trunk (Qwen 4, GLM 4.5): the
+/// last `nextn_predict_layers` blocks, which llama.cpp skips unless it is
+/// asked for speculative decoding, have no parts or KV, but still count as
+/// layers.
+#[test]
+fn mtp_layers_are_left_out() {
+    use aie_gguf::Value;
+    let dir = std::env::temp_dir().join(format!("aie-anatomy-mtp-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let p = dir.join("mtp.gguf");
+    let mut w = Writer::new()
+        .str("general.architecture", "qwen4exp")
+        .u32("qwen4exp.block_count", 5)
+        .u32("qwen4exp.nextn_predict_layers", 1)
+        .u32("qwen4exp.embedding_length", 64)
+        .u32("qwen4exp.attention.head_count", 16)
+        // an entry per block, the MTP head's included
+        .kv(
+            "qwen4exp.attention.head_count_kv",
+            Value::Array(4, vec![Value::U32(2); 5]),
+        )
+        .u32("qwen4exp.attention.key_length", 256)
+        .u32("qwen4exp.attention.value_length", 256);
+    for l in 0..5 {
+        for t in ["attn_q", "attn_k", "attn_v", "attn_output"] {
+            w = w.tensor(format!("blk.{l}.{t}.weight"), GgmlType::F32, &[4]);
+        }
+    }
+    w = w.tensor("blk.4.nextn.eh_proj.weight", GgmlType::F32, &[4]);
+    w.write_header_file(&p).unwrap();
+    let a = Anatomy::from_gguf(&Gguf::open_header(&p).unwrap()).unwrap();
+    // still a layer, as llama.cpp numbers layers for n_gpu_layers
+    assert_eq!(a.layers, 5);
+    assert!(
+        a.parts.iter().all(|p| !p.name.starts_with("blk.4.")),
+        "{:?}",
+        a.parts
+    );
+    assert_eq!(a.parts.len(), 16);
+    assert_eq!(a.kv_heads_by_layer, [2, 2, 2, 2]);
+    assert_eq!(a.kv.unwrap().layers, 4);
+    assert_eq!(a.kv_bytes(4, 1000, 2), 0);
+    assert_eq!(a.recurrent_bytes(4), 0);
+    // more MTP blocks than blocks is bad metadata
+    Writer::new()
+        .str("general.architecture", "qwen4exp")
+        .u32("qwen4exp.block_count", 2)
+        .u32("qwen4exp.nextn_predict_layers", 3)
+        .write_header_file(&p)
+        .unwrap();
+    assert!(matches!(
+        Anatomy::from_gguf(&Gguf::open_header(&p).unwrap()),
+        Err(Error::BadMetadata(_))
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// LFM2 shape: a per-layer `head_count_kv` array, 0 for convolution layers.
 #[test]
 fn per_layer_kv_heads_array() {

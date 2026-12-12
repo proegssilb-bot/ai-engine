@@ -51,8 +51,9 @@ const OPENAI_PASSTHROUGH: &[&str] = &[
 ];
 
 /// Reasoning effort levels a request may ask for: OpenAI's, ollama's
-/// `think` levels, and "none"/"off" for no thinking (as llama-server).
-const EFFORTS: &[&str] = &["none", "off", "minimal", "low", "medium", "high"];
+/// `think` levels, "xhigh" (Qwen 4), and "none"/"off" for no thinking (as
+/// llama-server).
+const EFFORTS: &[&str] = &["none", "off", "minimal", "low", "medium", "high", "xhigh"];
 
 fn check_effort(e: &str) -> Result<(), ApiError> {
     if EFFORTS.contains(&e) {
@@ -196,7 +197,7 @@ pub fn from_ollama(
         }
         Some(_) => {
             return Err(ApiError::bad_request(
-                "think must be true, false, or \"low\", \"medium\" or \"high\"",
+                "think must be true, false, or an effort level such as \"low\", \"medium\" or \"high\"",
             ));
         }
     }
@@ -225,6 +226,8 @@ mod tests {
         assert!(from_openai(empty.as_object().unwrap()).is_err());
         let banana = json!({ "messages": [{ "role": "user", "content": "hi" }], "reasoning_effort": "banana" });
         assert!(from_openai(banana.as_object().unwrap()).is_err());
+        let xhigh = json!({ "messages": [{ "role": "user", "content": "hi" }], "reasoning_effort": "xhigh" });
+        assert!(from_openai(xhigh.as_object().unwrap()).is_ok());
         let image = json!({ "messages": [{ "role": "user", "content": [
             { "type": "text", "text": "what is this?" },
             { "type": "image_url", "image_url": { "url": "data:," } }
