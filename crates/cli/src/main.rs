@@ -450,6 +450,8 @@ async fn place(
         loaded["description"].as_str().unwrap_or(""),
         loaded["n_ctx"],
         match loaded["misplaced"].as_u64() {
+            // automatic placement records where the load put things
+            Some(0) if v["intent"].is_null() => "placement as measured after loading".to_string(),
             Some(0) => "every weight verified where planned".to_string(),
             Some(n) => format!("{n} WEIGHTS NOT WHERE PLANNED"),
             None => String::new(),

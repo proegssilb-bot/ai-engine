@@ -71,18 +71,34 @@ pub async fn stats(st: State) -> Json<Value> {
     Json(Value::Object(out))
 }
 
-/// Bytes of weights on GPUs, per the worker's plan.
+/// Bytes of weights on GPUs, as the load check measured them; per the
+/// worker's plan only for weights the check never saw.
 pub fn gpu_bytes(w: &Worker) -> u64 {
-    let Ok(plan) = serde_json::from_str::<Plan>(&w.status.plan_json) else {
-        return 0;
-    };
     let Ok(a) = anatomy(&w.model_path) else {
         return 0;
     };
-    plan.bytes_by_tier(&a)
+    let plan = serde_json::from_str::<Plan>(&w.status.plan_json).ok();
+    let report = serde_json::from_str::<Value>(&w.status.placement_json).ok();
+    weights_on_gpus(&a, plan.as_ref(), report.as_ref())
+}
+
+/// See [`gpu_bytes`].
+fn weights_on_gpus(a: &Anatomy, plan: Option<&Plan>, report: Option<&Value>) -> u64 {
+    let measured = report
+        .and_then(|r| r.get("weights"))
+        .and_then(Value::as_object);
+    a.parts
         .iter()
-        .filter(|(t, _)| matches!(t, Tier::Gpu(_)))
-        .map(|(_, b)| b)
+        .filter(|p| match measured.and_then(|m| m.get(&p.name)) {
+            Some(w) => w
+                .get("Tier")
+                .and_then(|t| serde_json::from_value::<Tier>(t.clone()).ok())
+                .is_some_and(|t| matches!(t, Tier::Gpu(_))),
+            None => plan
+                .and_then(|pl| pl.tensors.get(&p.name))
+                .is_some_and(|t| matches!(t, Tier::Gpu(_))),
+        })
+        .map(|p| p.bytes)
         .sum()
 }
 
@@ -154,10 +170,13 @@ fn misplaced_detail(a: &Anatomy, plan: &Plan, report: &Value) -> Vec<Value> {
         else {
             continue;
         };
-        if actual
-            .get("Tier")
-            .and_then(|t| serde_json::from_value::<Tier>(t.clone()).ok())
-            == Some(*planned)
+        // as `Where::is`: seen only through copies is the file mapping
+        let on_disk = actual.as_str() == Some("HostViaCopy") && *planned == Tier::Disk;
+        if on_disk
+            || actual
+                .get("Tier")
+                .and_then(|t| serde_json::from_value::<Tier>(t.clone()).ok())
+                == Some(*planned)
         {
             continue;
         }
@@ -650,5 +669,37 @@ mod tests {
         // all where planned: nothing to report
         let ok = json!({ "weights": { "a": { "Tier": { "Gpu": 0 } }, "b": { "Tier": { "Gpu": 0 } }, "c": { "Tier": "Ram" } }});
         assert!(misplaced_detail(&a, &plan, &ok).is_empty());
+        // a disk-tier weight read only through a copy is where planned
+        let mut on_disk = plan.clone();
+        on_disk.tensors.insert("c".into(), Tier::Disk);
+        assert_eq!(misplaced_detail(&a, &on_disk, &report).len(), 1);
+    }
+
+    #[test]
+    fn gpu_bytes_follow_what_was_measured() {
+        let a = anatomy();
+        // the plan says everything is on disk ...
+        let plan = Plan {
+            layer_home: vec![Tier::Ram],
+            tensors: [
+                ("a".to_string(), Tier::Disk),
+                ("b".to_string(), Tier::Disk),
+                ("c".to_string(), Tier::Gpu(0)),
+            ]
+            .into(),
+            n_ctx: 1,
+            expert_cache_bytes: 0,
+            allow_repack: false,
+            host_node: None,
+        };
+        // ... the check found a on GPU 1 and b in a host buffer, and never saw c
+        let report = json!({ "weights": {
+            "a": { "Tier": { "Gpu": 1 } },
+            "b": { "Buffer": "CUDA_Host" },
+        }});
+        assert_eq!(weights_on_gpus(&a, Some(&plan), Some(&report)), 10 + 40);
+        // with no report, the plan is all there is
+        assert_eq!(weights_on_gpus(&a, Some(&plan), None), 40);
+        assert_eq!(weights_on_gpus(&a, None, None), 0);
     }
 }
