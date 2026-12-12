@@ -313,6 +313,23 @@ async fn serve_load_chat_place() {
     assert_eq!(r.status().as_u16(), 200);
     let rest = first.text().await.unwrap();
     assert!(rest.contains("\"done\":true"), "{rest}");
+    // each copy served exactly one of the two
+    let stats: Value = c
+        .get(format!("{base}/api/aie/stats"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let served: Vec<(u64, u64)> = stats
+        .as_object()
+        .unwrap()
+        .values()
+        .flat_map(|m| m["copies"].as_array().cloned().unwrap_or_default())
+        .map(|s| (s["copy"].as_u64().unwrap(), s["requests"].as_u64().unwrap()))
+        .collect();
+    assert_eq!(served, vec![(0, 1), (1, 1)], "{stats}");
     let ps: Value = c
         .get(format!("{base}/api/ps"))
         .send()
@@ -380,6 +397,17 @@ async fn serve_load_chat_place() {
         .await
         .unwrap();
     assert_eq!(r.status().as_u16(), 400);
+    // by the bulk check and apply too
+    let (code, v) = post(
+        &c,
+        &base,
+        "/api/aie/placement/check",
+        json!({ "edits": [{ "model": MODEL, "intent": wrong }] }),
+    )
+    .await;
+    assert_eq!(code, 200, "{v}");
+    assert_eq!(v["fits"], false, "{v}");
+    assert!(v.to_string().contains("copies.gpus lists 2 copies"), "{v}");
 
     // a placement that can't work is refused before it's saved
     let bad = json!({ "n_ctx": 2048, "layers": [{ "tier": "Disk", "amount": "Rest" }], "subsystems": {}, "embeddings": null, "output": null, "expert_cache_bytes": 0, "allow_repack": false });

@@ -57,6 +57,9 @@ message StatusReply {
   // memory and threads really are (aie_worker::numa::HostReport as JSON;
   // measured on each call, cached for two seconds).
   string host_json = 21;
+  // Of prompt_tokens, how many were reused from the cache rather than
+  // decoded (#18); prefill_ns covers only the rest.
+  uint64 cached_tokens = 22;
 }
 
 message ChatMessage {

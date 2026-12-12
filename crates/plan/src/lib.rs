@@ -113,13 +113,20 @@ pub struct Copies {
     #[serde(default)]
     pub count: u32,
     /// The GPUs each copy may use, by copy: `[[0], [1]]` puts copy 0 on
-    /// GPU 0 and copy 1 on GPU 1 (one copy per GPU). Inside a copy, the
+    /// GPU 0 and copy 1 on GPU 1 (one copy per GPU). GPUs are numbered as
+    /// the daemon sees them, so under `CUDA_VISIBLE_DEVICES=2,3` GPU 0 is
+    /// device 2. Inside a copy, the
     /// intent's GPU numbers count its own GPUs, so `Gpu(0)` is the first
     /// one listed. A copy without an entry sees every GPU, so copies can
     /// also each be split across the same GPUs.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub gpus: Vec<Vec<u32>>,
 }
+
+/// The most copies a placement may ask for. Each copy is a whole model in a
+/// process of its own, so a typo like 1000 would otherwise start workers
+/// until memory runs out.
+pub const MAX_COPIES: u32 = 16;
 
 impl Copies {
     pub fn count(&self) -> u32 {
@@ -137,6 +144,12 @@ impl Copies {
 
     /// Check against an intent that uses GPUs `0..used`.
     pub fn check(&self, used: u32) -> Result<(), String> {
+        if self.count > MAX_COPIES {
+            return Err(format!(
+                "copies.count is {}; at most {MAX_COPIES} copies are allowed",
+                self.count
+            ));
+        }
         if self.gpus.len() > self.count() as usize {
             return Err(format!(
                 "copies.gpus lists {} copies but count is {}",
@@ -279,6 +292,9 @@ mod copies_tests {
         };
         assert_eq!(shared.gpus_of(0), None);
         assert!(shared.check(2).is_ok());
+        let limit = |count| Copies { count, gpus: vec![] }.check(0);
+        assert!(limit(MAX_COPIES).is_ok());
+        assert!(limit(MAX_COPIES + 1).is_err());
     }
 
     #[test]

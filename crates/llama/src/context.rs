@@ -232,6 +232,13 @@ impl Context {
     /// Forget the conversation (clear the KV cache).
     pub fn clear(&mut self) {
         let _log = crate::log_read();
+        self.clear_holding_log();
+    }
+
+    /// [`Context::clear`] for callers that already hold the log lock for
+    /// reading: a thread mustn't take it twice (a waiting writer would
+    /// deadlock it).
+    fn clear_holding_log(&mut self) {
         // SAFETY: `self.ptr` is the llama_context this value owns, created non-null in `new`
         // and freed only in Drop. The memory handle belongs to the context.
         unsafe { sys::llama_memory_clear(sys::llama_get_memory(self.ptr.as_ptr()), true) }
@@ -256,12 +263,11 @@ impl Context {
             let cut = sys::llama_memory_seq_rm(mem, 0, n as i32, -1);
             (cut, sys::llama_memory_seq_pos_min(mem, 0))
         };
-        // clear() takes the same lock, which a thread mustn't hold twice
-        drop(log);
         if !cut || first != 0 {
-            self.clear();
+            self.clear_holding_log();
             return false;
         }
+        drop(log);
         self.cached.truncate(n);
         true
     }
@@ -287,7 +293,7 @@ impl Context {
             };
             if r != 0 {
                 // what's in the cache now isn't known: start over next time
-                self.clear();
+                self.clear_holding_log();
                 return Err(Error::Decode(match r {
                     1 => "no room in the KV cache (context full)".into(),
                     2 => "aborted".into(),
@@ -374,7 +380,7 @@ impl Context {
                 sys::llama_decode(self.ptr.as_ptr(), sys::llama_batch_get_one(&mut t, 1))
             };
             if r != 0 {
-                self.clear();
+                self.clear_holding_log();
                 return Err(Error::Decode(format!("llama_decode returned {r}")));
             }
             self.cached.push(t);
