@@ -8,7 +8,7 @@ use aie_proto::worker::{StatusReply, StatusRequest};
 use aie_worker::Placement;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant, SystemTime};
 use tokio::process::{Child, Command};
@@ -21,6 +21,11 @@ pub struct Worker {
     pub name: String,
     /// Which copy of the model this is; 0 for the first or only one.
     pub copy: u32,
+    /// The GPUs this copy was limited to, numbered as the daemon sees them;
+    /// `None` = every GPU, numbered as the daemon sees them already.
+    pub gpus: Option<Vec<u32>>,
+    /// The placement it was loaded with, to keep a model's copies alike.
+    placement: String,
     pub model_path: PathBuf,
     pub status: StatusReply,
     pub loaded_at: SystemTime,
@@ -32,6 +37,9 @@ pub struct Worker {
     /// `None` = stay loaded.
     keep_alive: StdMutex<Option<Duration>>,
     active: AtomicUsize,
+    /// Set (under `Manager::claims`) once it's chosen for unloading: no new
+    /// request may claim it after that.
+    retired: AtomicBool,
 }
 
 impl Worker {
@@ -51,13 +59,35 @@ impl Worker {
         Some(SystemTime::now() + ka.saturating_sub(idle))
     }
 
-    /// The model's name, with the copy for any but the first.
-    pub fn label(&self) -> String {
-        if self.copy == 0 {
-            self.name.clone()
-        } else {
-            format!("{} (copy {})", self.name, self.copy)
+    /// The daemon's number for the worker's GPU `k` (the worker numbers its
+    /// GPUs from 0 when its copy is limited to some).
+    pub fn host_gpu(&self, k: u32) -> u32 {
+        match &self.gpus {
+            Some(g) => g.get(k as usize).copied().unwrap_or(k),
+            None => k,
         }
+    }
+
+    /// A device name from the worker (`CUDA0`) as the daemon numbers it.
+    pub fn host_device(&self, name: &str) -> String {
+        let digits = name.len() - name.trim_end_matches(|c: char| c.is_ascii_digit()).len();
+        let (prefix, n) = name.split_at(name.len() - digits);
+        match n.parse::<u32>() {
+            Ok(k) if !prefix.is_empty() => format!("{prefix}{}", self.host_gpu(k)),
+            _ => name.to_string(),
+        }
+    }
+
+    /// The worker's plan with GPUs numbered as the daemon sees them.
+    pub fn host_plan(&self, mut plan: aie_plan::Plan) -> aie_plan::Plan {
+        let map = |t: &mut aie_plan::Tier| {
+            if let aie_plan::Tier::Gpu(k) = t {
+                *k = self.host_gpu(*k);
+            }
+        };
+        plan.layer_home.iter_mut().for_each(map);
+        plan.tensors.values_mut().for_each(map);
+        plan
     }
 
     pub fn is_busy(&self) -> bool {
@@ -66,6 +96,7 @@ impl Worker {
 }
 
 /// Holds a worker busy for the length of a request; on drop it's marked used.
+/// Made only from a worker already claimed for the request.
 pub struct Lease(pub Arc<Worker>);
 
 impl Drop for Lease {
@@ -107,6 +138,9 @@ pub struct Manager {
     workers: Mutex<HashMap<String, Vec<Arc<Worker>>>>,
     /// Loads happen one at a time: each needs to see the memory the previous one took.
     loading: Mutex<()>,
+    /// Choosing a copy for a request and choosing one to unload both happen
+    /// under this, so neither sees the other half done.
+    claims: StdMutex<()>,
     seq: AtomicU64,
     /// Start workers in a systemd user scope with swap forbidden: holds the
     /// RAM tier without root, mlock or a driver (spikes/memory, phase C).
@@ -156,6 +190,7 @@ impl Manager {
             cfg,
             workers: Mutex::new(HashMap::new()),
             loading: Mutex::new(()),
+            claims: StdMutex::new(()),
             seq: AtomicU64::new(0),
             swap_free_scope,
         })
@@ -177,8 +212,8 @@ impl Manager {
         spec: &LoadSpec,
         keep_alive: Option<Duration>,
     ) -> Result<Lease, String> {
+        // claimed for this request already, so no unload can take it
         let w = self.get_or_load(spec).await?;
-        w.active.fetch_add(1, Ordering::SeqCst);
         *w.keep_alive.lock().unwrap() = keep_alive;
         *w.last_used.lock().unwrap() = Instant::now();
         Ok(Lease(w))
@@ -214,24 +249,44 @@ impl Manager {
         }
     }
 
-    /// The copy a request should use: an idle one if any, else the least
-    /// busy; `None` when another copy may be started instead.
-    fn pick(live: &[Arc<Worker>], copies: u32) -> Option<Arc<Worker>> {
-        let least = live
+    /// Claim the copy a request should use: an idle one if any, else the
+    /// least busy; `None` when another copy may be started instead. Choosing
+    /// and claiming are one step, so two requests arriving together can't
+    /// both take the same idle copy.
+    fn claim(&self, live: &[Arc<Worker>], copies: u32) -> Option<Arc<Worker>> {
+        let _c = self.claims.lock().unwrap();
+        let open: Vec<&Arc<Worker>> = live
+            .iter()
+            .filter(|w| !w.retired.load(Ordering::SeqCst))
+            .collect();
+        let least = open
             .iter()
             .min_by_key(|w| (w.active.load(Ordering::SeqCst), w.copy))?;
-        if !least.is_busy() || live.len() >= copies as usize {
-            Some(least.clone())
+        if !least.is_busy() || open.len() >= copies as usize {
+            least.active.fetch_add(1, Ordering::SeqCst);
+            Some((*least).clone())
         } else {
             None
         }
     }
 
+    /// Mark an idle worker for unloading; false if it's serving a request
+    /// (or was claimed meanwhile) or is going already.
+    fn retire_if_idle(&self, w: &Worker) -> bool {
+        let _c = self.claims.lock().unwrap();
+        if w.is_busy() || w.retired.load(Ordering::SeqCst) {
+            return false;
+        }
+        w.retired.store(true, Ordering::SeqCst);
+        true
+    }
+
+    /// A copy of the model for one request, claimed for it (see `Lease`).
     async fn get_or_load(&self, spec: &LoadSpec) -> Result<Arc<Worker>, String> {
         let copies = spec.copies().count();
         let live = self.alive(&spec.name).await;
         if live.iter().all(|w| w.n_ctx >= spec.n_ctx)
-            && let Some(w) = Self::pick(&live, copies)
+            && let Some(w) = self.claim(&live, copies)
         {
             return Ok(w);
         }
@@ -240,31 +295,34 @@ impl Manager {
         if live.iter().any(|w| w.n_ctx < spec.n_ctx) {
             // a bigger context was asked for: reload
             self.unload(&spec.name).await;
-        } else if let Some(w) = Self::pick(&live, copies) {
+        } else if let Some(w) = self.claim(&live, copies) {
             return Ok(w);
         }
         let live = self.alive(&spec.name).await;
         let free = (0..copies).find(|k| live.iter().all(|w| w.copy != *k));
-        let copy = match (free, Self::pick(&live, u32::MAX)) {
-            (Some(k), _) => k,
-            // every copy number is taken (the count was lowered meanwhile)
-            (None, Some(w)) => return Ok(w),
-            (None, None) => 0,
-        };
-        if let Some(busy) = Self::pick(&live, u32::MAX) {
-            // an extra copy only if it fits as things are; never by
-            // unloading other models, and the busy copies still serve
-            return match self.spawn(spec, copy).await {
-                Ok(w) => Ok(w),
-                Err(e) => {
-                    eprintln!(
-                        "{}: copy {copy} didn't load, sharing a running one: {e}",
+        let key = placement_key(&spec.placement);
+        if live.iter().any(|w| !w.retired.load(Ordering::SeqCst)) {
+            // Every running copy is busy. Start another only if a copy
+            // number is free, it fits as things are (never by unloading
+            // other models), and the running copies were loaded with this
+            // same placement: a placement saved without reload applies at
+            // the next reload, to every copy at once.
+            if let Some(k) = free
+                && live.iter().all(|w| w.placement == key)
+            {
+                match self.spawn(spec, k).await {
+                    Ok(w) => return Ok(w),
+                    Err(e) => eprintln!(
+                        "{}: copy {k} didn't load, sharing a running one: {e}",
                         spec.name
-                    );
-                    Ok(busy)
+                    ),
                 }
-            };
+            }
+            if let Some(w) = self.claim(&live, u32::MAX) {
+                return Ok(w);
+            }
         }
+        let copy = free.unwrap_or(0);
         match self.spawn(spec, copy).await {
             Ok(w) => Ok(w),
             Err(first) => {
@@ -350,10 +408,12 @@ impl Manager {
             ));
         }
         let cfg_path = run.join(format!("{}-{id}.json", sanitize(&spec.name)));
+        // `@` never appears in a sanitized name, so a copy's log can't
+        // share a path with another model's
         let log_path = if copy == 0 {
             logs.join(format!("{}.log", sanitize(&spec.name)))
         } else {
-            logs.join(format!("{}.copy{copy}.log", sanitize(&spec.name)))
+            logs.join(format!("{}@copy{copy}.log", sanitize(&spec.name)))
         };
         let wcfg = self.worker_config(spec);
         let json = serde_json::to_vec_pretty(&wcfg).map_err(|e| e.to_string())?;
@@ -379,20 +439,17 @@ impl Manager {
         } else {
             Command::new(&self.cfg.worker_exe)
         };
-        if let Some(gpus) = spec.copies().gpus_of(copy) {
+        let gpus = spec.copies().gpus_of(copy).map(<[u32]>::to_vec);
+        if let Some(gpus) = &gpus {
             // the copy sees only its GPUs, numbered from 0 in the order
             // given; one variable per backend (CUDA, ROCm, Vulkan)
-            let list = gpus
-                .iter()
-                .map(u32::to_string)
-                .collect::<Vec<_>>()
-                .join(",");
             for var in [
                 "CUDA_VISIBLE_DEVICES",
                 "HIP_VISIBLE_DEVICES",
                 "GGML_VK_VISIBLE_DEVICES",
             ] {
-                cmd.env(var, &list);
+                let inherited = std::env::var(var).ok();
+                cmd.env(var, narrow(inherited.as_deref(), gpus)?);
             }
         }
         let mut child = cmd
@@ -434,6 +491,8 @@ impl Manager {
         let w = Arc::new(Worker {
             name: spec.name.clone(),
             copy,
+            gpus,
+            placement: placement_key(&spec.placement),
             model_path: spec.path.clone(),
             n_ctx: status.n_ctx,
             status,
@@ -443,7 +502,9 @@ impl Manager {
             client,
             last_used: StdMutex::new(Instant::now()),
             keep_alive: StdMutex::new(Some(self.cfg.keep_alive)),
-            active: AtomicUsize::new(0),
+            // claimed for the request that started it
+            active: AtomicUsize::new(1),
+            retired: AtomicBool::new(false),
         });
         self.workers
             .lock()
@@ -471,13 +532,21 @@ impl Manager {
         stop(w).await;
     }
 
+    /// Unload this copy if no request is using it (keep_alive 0 at the end
+    /// of a request: the model's other copies may still be serving).
+    pub async fn unload_if_idle(&self, w: &Arc<Worker>) {
+        if self.retire_if_idle(w) {
+            self.unload_one(w).await;
+        }
+    }
+
     /// Unload every worker not serving a request. Returns how many.
     pub async fn unload_idle(&self) -> usize {
         let idle: Vec<Arc<Worker>> = self
             .list()
             .await
             .into_iter()
-            .filter(|w| !w.is_busy())
+            .filter(|w| self.retire_if_idle(w))
             .collect();
         for w in &idle {
             self.unload_one(w).await;
@@ -501,7 +570,14 @@ impl Manager {
 
     /// A model's first running copy.
     pub async fn get(&self, name: &str) -> Option<Arc<Worker>> {
-        self.alive(name).await.into_iter().min_by_key(|w| w.copy)
+        self.copies(name).await.into_iter().next()
+    }
+
+    /// A model's running copies, by copy number.
+    pub async fn copies(&self, name: &str) -> Vec<Arc<Worker>> {
+        let mut v = self.alive(name).await;
+        v.sort_by_key(|w| w.copy);
+        v
     }
 
     /// Unload idle workers whose keep-alive has run out; call periodically.
@@ -511,11 +587,11 @@ impl Manager {
             .await
             .into_iter()
             .filter(|w| {
-                !w.is_busy()
-                    && match *w.keep_alive.lock().unwrap() {
-                        Some(ka) => w.last_used.lock().unwrap().elapsed() >= ka,
-                        None => false,
-                    }
+                let expired = match *w.keep_alive.lock().unwrap() {
+                    Some(ka) => w.last_used.lock().unwrap().elapsed() >= ka,
+                    None => false,
+                };
+                expired && self.retire_if_idle(w)
             })
             .collect();
         for w in &expired {
@@ -529,6 +605,34 @@ impl Manager {
             self.unload(&n).await;
         }
     }
+}
+
+/// A placement in a comparable form.
+fn placement_key(p: &Placement) -> String {
+    serde_json::to_string(p).unwrap_or_default()
+}
+
+/// The `*_VISIBLE_DEVICES` value that shows a copy the GPUs `gpus`, which
+/// are numbered as the daemon sees them: through the daemon's own value of
+/// the variable (`inherited`) when it has one.
+fn narrow(inherited: Option<&str>, gpus: &[u32]) -> Result<String, String> {
+    let ids: Vec<String> = match inherited.map(str::trim).filter(|v| !v.is_empty()) {
+        None => gpus.iter().map(u32::to_string).collect(),
+        Some(v) => {
+            let visible: Vec<&str> = v.split(',').map(str::trim).collect();
+            gpus.iter()
+                .map(|g| {
+                    visible.get(*g as usize).map(|d| d.to_string()).ok_or_else(|| {
+                        format!(
+                            "copies.gpus names GPU {g}, but the daemon sees only {} ({v})",
+                            visible.len()
+                        )
+                    })
+                })
+                .collect::<Result<_, _>>()?
+        }
+    };
+    Ok(ids.join(","))
 }
 
 fn aie_llama_pin_defaults() -> aie_worker::PinOptions {
@@ -596,6 +700,17 @@ fn error_reason(stderr: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn copy_gpus_go_through_the_daemons_own_visible_devices() {
+        assert_eq!(narrow(None, &[1, 0]).unwrap(), "1,0");
+        assert_eq!(narrow(Some(""), &[1]).unwrap(), "1");
+        assert_eq!(narrow(Some("2,3"), &[1]).unwrap(), "3");
+        assert_eq!(narrow(Some("GPU-a, GPU-b"), &[1, 0]).unwrap(), "GPU-b,GPU-a");
+        assert!(narrow(Some("2,3"), &[2]).is_err());
+    }
+
     #[test]
     fn error_reasons_are_one_line_and_name_what_does_not_fit() {
         let fit = "llama log noise\nerror: this placement doesn't fit:\nRAM          15000 MiB needed of      7000 free (weights 600, KV 14000, expert cache 0, overhead 256)  DOES NOT FIT\ndisk             0 MiB mapped (may be dropped from RAM)\n";
