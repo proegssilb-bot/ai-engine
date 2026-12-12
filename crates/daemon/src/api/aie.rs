@@ -232,6 +232,7 @@ pub async fn get_placement(
             "layers": a.layers,
             "moe": a.moe,
             "kv": a.kv,
+            "recurrent": a.recurrent,
             "bytes": a.total_bytes(),
             "subsystems": subsystems,
         },
@@ -662,6 +663,8 @@ mod tests {
             context_train: None,
             moe: None,
             kv: None,
+            kv_heads_by_layer: vec![],
+            recurrent: None,
             parts: vec![
                 part("a", Subsystem::Attention, 10),
                 part("b", Subsystem::Attention, 20),
