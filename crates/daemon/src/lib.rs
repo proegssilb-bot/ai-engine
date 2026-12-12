@@ -69,7 +69,8 @@ pub struct GenOptions {
     /// What the request set; the rest comes from the model ([`sampling`]).
     pub sampling: sampling::Requested,
     pub max_tokens: u32,
-    pub stop: Vec<String>,
+    /// `None` = the model's stop list; `Some(vec![])` = no stop strings.
+    pub stop: Option<Vec<String>>,
     pub n_ctx: Option<u32>,
     /// `None` = stay loaded; `Some(0)` = unload right after.
     pub keep_alive: Option<Duration>,
@@ -260,11 +261,8 @@ impl Daemon {
         let r = self.resolve(model)?;
         let defaults = self.defaults.get(&r);
         let sampling = defaults.apply(&o.sampling);
-        let stop = if o.stop.is_empty() {
-            defaults.stop()
-        } else {
-            o.stop
-        };
+        // an omitted stop list takes the model's; an explicit [] means none
+        let stop = o.stop.unwrap_or_else(|| defaults.stop());
         let spec = self.load_spec(&r, o.n_ctx)?;
         let lease = self
             .workers

@@ -71,7 +71,7 @@ fn gen_options(
             .filter(|n| *n > 0)
             .map(|n| n as u32)
             .unwrap_or(0),
-        stop: o.stop.unwrap_or_default(),
+        stop: o.stop,
         n_ctx: o.num_ctx,
         keep_alive: keep_alive(ka, d.cfg.keep_alive)?,
     })

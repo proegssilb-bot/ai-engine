@@ -76,13 +76,14 @@ impl IntoResponse for ApiError {
     }
 }
 
-/// ollama's sampling defaults.
+/// Sampling for a model that sets none: llama.cpp's own defaults
+/// (`common_params_sampling`), which is what #15 asks for.
 pub fn default_sampling() -> Sampling {
     Sampling {
         temperature: 0.8,
         top_k: 40,
-        top_p: 0.9,
-        min_p: 0.0,
+        top_p: 0.95,
+        min_p: 0.05,
         seed: u32::MAX,
     }
 }
@@ -116,14 +117,16 @@ pub fn content_text(v: &serde_json::Value) -> Result<String, ApiError> {
     }
 }
 
-/// `stop` as a string or a list of strings.
-pub fn stop_list(v: Option<&serde_json::Value>) -> Vec<String> {
+/// `stop` as a string or a list of strings. `None` when it is absent (or
+/// null), so the model's defaults apply; an explicit `[]` stays empty.
+pub fn stop_list(v: Option<&serde_json::Value>) -> Option<Vec<String>> {
     match v {
-        Some(serde_json::Value::String(s)) => vec![s.clone()],
-        Some(serde_json::Value::Array(a)) => a
-            .iter()
-            .filter_map(|x| x.as_str().map(String::from))
-            .collect(),
-        _ => vec![],
+        Some(serde_json::Value::String(s)) => Some(vec![s.clone()]),
+        Some(serde_json::Value::Array(a)) => Some(
+            a.iter()
+                .filter_map(|x| x.as_str().map(String::from))
+                .collect(),
+        ),
+        _ => None,
     }
 }

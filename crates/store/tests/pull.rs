@@ -473,3 +473,35 @@ async fn oci_manifest_without_gguf_is_explained() {
         .unwrap_err();
     assert!(err.to_string().contains("no GGUF layer"), "{err}");
 }
+
+#[tokio::test]
+async fn a_params_layer_bigger_than_it_says_is_skipped_not_buffered() {
+    let (a, cfg) = (vec![5u8; 100], b"{}".to_vec());
+    // declared as tiny, served as far more than the 64 KiB cap
+    let big = format!("{{\"x\": \"{}\"}}", "a".repeat(200 << 10)).into_bytes();
+    let manifest = serde_json::json!({
+        "schemaVersion": 2,
+        "mediaType": "application/vnd.oci.image.manifest.v1+json",
+        "config": { "mediaType": "application/vnd.aie.config.v1+json", "digest": format!("sha256:{}", sha256(&cfg)), "size": 2 },
+        "layers": [
+            { "mediaType": "application/vnd.aie.model.gguf", "digest": format!("sha256:{}", sha256(&a)), "size": a.len() },
+            { "mediaType": "application/vnd.ollama.image.params", "digest": format!("sha256:{}", sha256(&big)), "size": 10 },
+        ]
+    });
+    let mut reg = oci::Reg {
+        manifest: manifest.to_string(),
+        ..Default::default()
+    };
+    reg.blobs.insert(sha256(&a), a.clone());
+    reg.blobs.insert(sha256(&big), big);
+    let addr = oci::serve(reg).await;
+    let store = tmp_store("oci-big-params");
+    let r = match ModelRef::parse(&format!("{addr}/m/q:v1")).unwrap() {
+        ModelRef::Oci(r) => r,
+        other => panic!("{other:?}"),
+    };
+    // the optional layer is dropped; the model is pulled
+    let model = store.pull_oci(&r, &mut noop()).await.unwrap();
+    assert!(model.manifest.params.is_empty());
+    assert_eq!(std::fs::read(&model.path).unwrap(), a);
+}

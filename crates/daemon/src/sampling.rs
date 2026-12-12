@@ -2,7 +2,7 @@
 //!
 //! A field a request leaves out comes from the model: first its registry
 //! params layer (kept in the store manifest when pulled), then its GGUF
-//! `general.sampling.*` keys, then ollama's defaults.
+//! `general.sampling.*` keys, then llama.cpp's defaults.
 
 use crate::Resolved;
 use aie_proto::worker::Sampling;
@@ -38,11 +38,11 @@ impl ModelDefaults {
 
     /// `stop` as the model gives it: one string or a list.
     pub fn stop(&self) -> Vec<String> {
-        crate::api::stop_list(self.0.get("stop"))
+        crate::api::stop_list(self.0.get("stop")).unwrap_or_default()
     }
 
     /// The sampling a request gets: its own fields, then these, then
-    /// ollama's defaults ([`crate::api::default_sampling`]).
+    /// llama.cpp's defaults ([`crate::api::default_sampling`]).
     pub fn apply(&self, r: &Requested) -> Sampling {
         let base = crate::api::default_sampling();
         Sampling {
@@ -53,7 +53,10 @@ impl ModelDefaults {
             top_k: r.top_k.or(self.i32("top_k")).unwrap_or(base.top_k),
             top_p: r.top_p.or(self.f32("top_p")).unwrap_or(base.top_p),
             min_p: r.min_p.or(self.f32("min_p")).unwrap_or(base.min_p),
-            seed: r.seed.unwrap_or(base.seed),
+            seed: r
+                .seed
+                .or_else(|| u32::try_from(self.0.get("seed")?.as_i64()?).ok())
+                .unwrap_or(base.seed),
         }
     }
 
@@ -101,15 +104,36 @@ pub fn from_gguf(g: &aie_gguf::Gguf) -> BTreeMap<String, Value> {
         .collect()
 }
 
-/// Registry params override the GGUF's keys of the same name.
+/// Whether a registry value has the type its option needs. Options this
+/// doesn't use pass as they are (they're only shown).
+fn usable(key: &str, v: &Value) -> bool {
+    match key {
+        "temperature" | "top_p" | "min_p" => v.is_number(),
+        "top_k" | "seed" => v.is_i64() || v.is_u64(),
+        "stop" => v.is_string() || v.as_array().is_some_and(|a| a.iter().all(Value::is_string)),
+        _ => true,
+    }
+}
+
+/// Registry params override the GGUF's keys of the same name, unless the
+/// registry's value is the wrong type (then the GGUF's stands).
 pub fn merge(registry: &BTreeMap<String, Value>, gguf: BTreeMap<String, Value>) -> ModelDefaults {
     let mut out = gguf;
-    out.extend(registry.iter().map(|(k, v)| (k.clone(), v.clone())));
+    for (k, v) in registry {
+        if usable(k, v) {
+            out.insert(k.clone(), v.clone());
+        } else {
+            eprintln!("ignoring the registry's {k} = {v}: not the type it needs");
+        }
+    }
     ModelDefaults(out)
 }
 
-/// A file's modification time and length: when either changes, read again.
-type Stamp = (Option<SystemTime>, u64);
+/// What identifies a file's contents without reading it: the file it
+/// really is (a store path is a symlink to a blob named by its digest), its
+/// inode, length, and change and modification times (ctime can't be set
+/// back by hand, unlike mtime).
+type Stamp = (Option<PathBuf>, u64, u64, i64, i64, Option<SystemTime>);
 /// Defaults read from a GGUF, and the file as it was when read.
 type Entry = (Stamp, BTreeMap<String, Value>);
 
@@ -126,10 +150,15 @@ impl Cache {
             .as_ref()
             .map(|m| m.params.clone())
             .unwrap_or_default();
+        use std::os::unix::fs::MetadataExt;
         let meta = std::fs::metadata(&r.path).ok();
         let stamp: Stamp = (
-            meta.as_ref().and_then(|m| m.modified().ok()),
+            std::fs::canonicalize(&r.path).ok(),
+            meta.as_ref().map_or(0, |m| m.ino()),
             meta.as_ref().map_or(0, |m| m.len()),
+            meta.as_ref().map_or(0, |m| m.ctime()),
+            meta.as_ref().map_or(0, |m| m.ctime_nsec()),
+            meta.as_ref().and_then(|m| m.modified().ok()),
         );
         let mut cache = self.0.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((seen, d)) = cache.get(&r.path)
@@ -155,13 +184,13 @@ mod tests {
     }
 
     #[test]
-    fn request_then_model_then_ollama() {
+    fn request_then_model_then_llama_cpp() {
         let d = defaults(json!({ "temperature": 1, "top_k": 20, "top_p": 0.95 }));
-        // nothing asked: the model's own, and ollama's min_p
+        // nothing asked: the model's own, and llama.cpp's min_p
         let s = d.apply(&Requested::default());
         assert_eq!(
             (s.temperature, s.top_k, s.top_p, s.min_p),
-            (1.0, 20, 0.95, 0.0)
+            (1.0, 20, 0.95, 0.05)
         );
         // asked: the request wins
         let s = d.apply(&Requested {
@@ -171,13 +200,26 @@ mod tests {
             ..Default::default()
         });
         assert_eq!((s.temperature, s.top_k, s.top_p, s.seed), (0.0, 5, 0.95, 7));
-        // a model with no defaults: ollama's
+        // a model with no defaults: llama.cpp's
         let s = ModelDefaults::default().apply(&Requested::default());
         let o = crate::api::default_sampling();
         assert_eq!(
             (s.temperature, s.top_k, s.top_p, s.min_p),
             (o.temperature, o.top_k, o.top_p, o.min_p)
         );
+    }
+
+    #[test]
+    fn a_wrongly_typed_registry_value_keeps_the_gguf_one() {
+        let gguf: BTreeMap<String, Value> =
+            serde_json::from_value(json!({ "temperature": 0.6 })).unwrap();
+        let reg: BTreeMap<String, Value> =
+            serde_json::from_value(json!({ "temperature": "0.5", "seed": 42 })).unwrap();
+        let d = merge(&reg, gguf);
+        let s = d.apply(&Requested::default());
+        assert_eq!(s.temperature, 0.6);
+        // and the model's own seed is used when the request has none
+        assert_eq!(s.seed, 42);
     }
 
     #[test]

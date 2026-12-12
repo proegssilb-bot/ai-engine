@@ -24,6 +24,8 @@ pub const GGUF_MEDIA_TYPES: &[&str] = &[
 pub const PARAMS_MEDIA_TYPE: &str = "application/vnd.ollama.image.params";
 /// Bigger than any real params layer (a few hundred bytes); refuse past it.
 const MAX_PARAMS_BYTES: u64 = 64 << 10;
+/// How long fetching the params layer may take before it's skipped.
+const PARAMS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 const MANIFEST_ACCEPT: &str = "application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json";
 
@@ -228,10 +230,26 @@ impl Client {
             )));
         }
         let url = self.blob_url(r, &format!("sha256:{}", layer.sha256));
-        let body = crate::hf::check(self.get_authed(&url, "*/*").await?, &url)
-            .await?
-            .bytes()
-            .await?;
+        // Optional and tiny: a registry that stalls or sends more than the
+        // cap is given up on, not waited for or buffered.
+        let fetch = async {
+            let mut resp = crate::hf::check(self.get_authed(&url, "*/*").await?, &url).await?;
+            let mut body = Vec::new();
+            while let Some(chunk) = resp.chunk().await? {
+                if (body.len() + chunk.len()) as u64 > MAX_PARAMS_BYTES {
+                    return Err(Error::Manifest(format!(
+                        "{r}: params layer is larger than the {MAX_PARAMS_BYTES} bytes allowed"
+                    )));
+                }
+                body.extend_from_slice(&chunk);
+            }
+            Ok::<_, Error>(body)
+        };
+        let body = tokio::time::timeout(PARAMS_TIMEOUT, fetch)
+            .await
+            .map_err(|_| {
+                Error::Http(format!("{r}: params layer took over {PARAMS_TIMEOUT:?}"))
+            })??;
         let actual = crate::hex(&<sha2::Sha256 as sha2::Digest>::digest(&body));
         if actual != layer.sha256 {
             return Err(Error::Digest {
@@ -245,10 +263,12 @@ impl Client {
     }
 
     /// [`Client::resolve`], plus the params layer if there is one.
+    /// The params layer is `Err` when the manifest lists one this can't
+    /// fetch (a digest other than SHA-256): optional, so callers skip it.
     pub async fn resolve_with_params(
         &self,
         r: &OciRef,
-    ) -> Result<(String, Vec<Layer>, Option<Layer>), Error> {
+    ) -> Result<(String, Vec<Layer>, Option<Result<Layer, Error>>), Error> {
         let url = format!(
             "{}://{}/v2/{}/manifests/{}",
             self.scheme, r.registry, r.repository, r.reference
@@ -313,12 +333,16 @@ impl Client {
             .layers
             .iter()
             .find(|l| l.media_type == PARAMS_MEDIA_TYPE)
-            .and_then(|d| {
-                Some(Layer {
+            .map(|d| match d.digest.strip_prefix("sha256:") {
+                Some(sha) => Ok(Layer {
                     file_name: "params".into(),
-                    sha256: d.digest.strip_prefix("sha256:")?.to_string(),
+                    sha256: sha.to_string(),
                     size: d.size,
-                })
+                }),
+                None => Err(Error::Manifest(format!(
+                    "params layer digest {} isn't sha256",
+                    d.digest
+                ))),
             });
         Ok((digest, layers, params))
     }

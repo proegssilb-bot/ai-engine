@@ -304,13 +304,15 @@ impl Store {
         let client = oci::Client::for_registry(&r.registry)?;
         let (digest, layers, params) = client.resolve_with_params(r).await?;
         // Small and optional: a bad params layer doesn't stop the pull.
-        let params = match &params {
-            Some(l) => client.params(r, l).await.unwrap_or_else(|e| {
-                eprintln!("{r}: ignoring the params layer: {e}");
-                Default::default()
-            }),
-            None => Default::default(),
-        };
+        let params = match params {
+            Some(Ok(l)) => client.params(r, &l).await,
+            Some(Err(e)) => Err(e),
+            None => Ok(Default::default()),
+        }
+        .unwrap_or_else(|e| {
+            eprintln!("{r}: ignoring the params layer: {e}");
+            Default::default()
+        });
         let mut entries = Vec::new();
         for l in &layers {
             let url = client.blob_url(r, &format!("sha256:{}", l.sha256));
