@@ -23,6 +23,35 @@ const THINK_CLOSE: &str = "</think>";
 const CALL_OPEN: &str = "<tool_call>";
 const CALL_CLOSE: &str = "</tool_call>";
 
+/// Template instructions one render may run. Real templates use a few
+/// hundred per message, so this allows conversations far past any context
+/// window, while a runaway loop stops after a few seconds of CPU at most.
+const MAX_TEMPLATE_FUEL: u64 = 50_000_000;
+/// The largest prompt a template may render: well beyond the text of a
+/// million-token context.
+const MAX_PROMPT_BYTES: usize = 32 << 20;
+
+/// A buffer that refuses to grow past [`MAX_PROMPT_BYTES`].
+struct Capped(Vec<u8>, bool);
+
+impl std::io::Write for Capped {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.0.len() + buf.len() > MAX_PROMPT_BYTES {
+            self.1 = true;
+            return Err(std::io::Error::other(format!(
+                "the prompt is over {} MiB",
+                MAX_PROMPT_BYTES >> 20
+            )));
+        }
+        self.0.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 /// Special tokens whose text the parser needs to see. Other special tokens
 /// (`<|im_end|>`) are rendered as nothing, as in plain generation.
 pub const TAGS: &[&str] = &[THINK_OPEN, THINK_CLOSE, CALL_OPEN, CALL_CLOSE];
@@ -225,17 +254,26 @@ fn strftime(secs: i64, format: &str) -> String {
 
 /// Messages as templates expect them: text content as a string, and tool
 /// call arguments as objects (OpenAI sends them as JSON text).
-fn template_messages(messages: &[Json]) -> Vec<Json> {
+/// Content parts other than text (images, audio) are refused rather than
+/// dropped, so the model never answers without what it was sent.
+fn template_messages(messages: &[Json]) -> Result<Vec<Json>, String> {
     messages
         .iter()
         .map(|m| {
             let mut m = m.clone();
             if let Some(parts) = m.get("content").and_then(Json::as_array) {
-                let text: String = parts
-                    .iter()
-                    .filter(|p| p["type"] == "text")
-                    .filter_map(|p| p["text"].as_str())
-                    .collect();
+                let mut text = String::new();
+                for p in parts {
+                    match p["type"].as_str() {
+                        Some("text") => text.push_str(p["text"].as_str().unwrap_or("")),
+                        other => {
+                            return Err(format!(
+                                "content part type {} isn't supported",
+                                other.unwrap_or("(none)")
+                            ));
+                        }
+                    }
+                }
                 m["content"] = json!(text);
             }
             if m.get("content").is_none_or(Json::is_null) {
@@ -251,7 +289,7 @@ fn template_messages(messages: &[Json]) -> Vec<Json> {
                     }
                 }
             }
-            m
+            Ok(m)
         })
         .collect()
 }
@@ -273,6 +311,9 @@ impl Template {
         env.add_filter("tojson", tojson);
         env.add_function("raise_exception", raise_exception);
         env.add_function("strftime_now", strftime_now);
+        // a template comes with the model, so bound what rendering it can
+        // cost: instructions run (fuel) here, prompt size in `Capped`
+        env.set_fuel(Some(MAX_TEMPLATE_FUEL));
         env.add_template_owned(TEMPLATE, source.to_string())
             .map_err(|e| format!("the chat template doesn't parse: {e}"))?;
         Ok(Template {
@@ -297,9 +338,20 @@ impl Template {
         if let Some(Json::Object(kw)) = req.get("chat_template_kwargs") {
             ctx.extend(kw.clone());
         }
-        ctx.insert("messages".into(), json!(template_messages(messages)));
+        ctx.insert("messages".into(), json!(template_messages(messages)?));
+        // tool_choice "none": the model isn't offered the tools at all
+        let tools = if req["tool_choice"] == "none" {
+            Vec::new()
+        } else {
+            tools
+        };
         if !tools.is_empty() {
             ctx.insert("tools".into(), json!(tools));
+            for k in ["tool_choice", "parallel_tool_calls"] {
+                if let Some(v) = req.get(k).filter(|v| !v.is_null()) {
+                    ctx.insert(k.into(), v.clone());
+                }
+            }
         }
         ctx.insert("add_generation_prompt".into(), json!(true));
         ctx.insert("bos_token".into(), json!(self.bos));
@@ -315,9 +367,17 @@ impl Template {
             ctx.insert("enable_thinking".into(), json!(b));
         }
         let t = self.env.get_template(TEMPLATE).map_err(|e| e.to_string())?;
-        let prompt = t
-            .render(Value::from(Serde(Json::Object(ctx))))
-            .map_err(|e| format!("rendering the chat template: {e}"))?;
+        let mut out = Capped(Vec::new(), false);
+        let rendered = t.render_captured_to(Value::from(Serde(Json::Object(ctx))), &mut out);
+        if out.1 {
+            return Err(format!(
+                "the chat template rendered a prompt over {} MiB",
+                MAX_PROMPT_BYTES >> 20
+            ));
+        }
+        rendered.map_err(|e| format!("rendering the chat template: {e}"))?;
+        let prompt = String::from_utf8(out.0)
+            .map_err(|_| "the chat template rendered invalid UTF-8".to_string())?;
         let thinking_open = prompt.trim_end().ends_with(THINK_OPEN);
         Ok(Rendered {
             prompt,
@@ -357,8 +417,9 @@ pub struct Parser {
     held: String,
     tools: bool,
     calls: Vec<ToolCall>,
-    seen_content: bool,
-    seen_reasoning: bool,
+    /// Drop leading whitespace from the next text: set right after `<think>`,
+    /// `</think>` and `</tool_call>`, whose separators aren't output.
+    trim: bool,
 }
 
 /// The length of the longest suffix of `s` that is a proper prefix of one
@@ -379,12 +440,17 @@ fn parse_call(body: &str) -> Option<(String, String)> {
     if body.starts_with('{') {
         let v: Json = serde_json::from_str(body).ok()?;
         let name = v["name"].as_str()?.to_string();
+        // arguments must be an object (or JSON text of one); anything else
+        // is not taken as a call, so no client runs a tool on mangled input
         let args = match v.get("arguments").or_else(|| v.get("parameters")) {
-            Some(Json::String(s)) => s.clone(),
-            Some(a) => a.to_string(),
-            None => "{}".into(),
+            Some(Json::String(s)) => serde_json::from_str::<Json>(s).ok()?,
+            Some(a) => a.clone(),
+            None => json!({}),
         };
-        return Some((name, args));
+        if !args.is_object() {
+            return None;
+        }
+        return Some((name, args.to_string()));
     }
     let rest = body.strip_prefix("<function=")?;
     let (name, mut rest) = rest.split_once('>')?;
@@ -414,8 +480,7 @@ impl Parser {
             held: String::new(),
             tools: r.tools,
             calls: Vec::new(),
-            seen_content: false,
-            seen_reasoning: false,
+            trim: r.thinking_open,
         }
     }
 
@@ -429,34 +494,14 @@ impl Parser {
     }
 
     fn push_out(&mut self, out: &mut Vec<Out>, text: &str) {
+        let text = if self.trim { text.trim_start() } else { text };
         if text.is_empty() {
             return;
         }
+        self.trim = false;
         match self.state {
-            State::Reasoning => {
-                // nor is the newline after <think>
-                let text = if self.seen_reasoning {
-                    text
-                } else {
-                    text.trim_start()
-                };
-                if !text.is_empty() {
-                    self.seen_reasoning = true;
-                    out.push(Out::Reasoning(text.into()));
-                }
-            }
-            State::Content => {
-                // the blank lines between </think> and the answer aren't content
-                let text = if self.seen_content {
-                    text
-                } else {
-                    text.trim_start()
-                };
-                if !text.is_empty() {
-                    self.seen_content = true;
-                    out.push(Out::Content(text.into()));
-                }
-            }
+            State::Reasoning => out.push(Out::Reasoning(text.into())),
+            State::Content => out.push(Out::Content(text.into())),
             State::Call => unreachable!("call bodies are buffered"),
         }
     }
@@ -477,6 +522,7 @@ impl Parser {
                     self.held.drain(..i + tag.len());
                     self.end_call(&body, &mut out);
                     self.state = State::Content;
+                    self.trim = true;
                 }
                 (State::Call, None) => return out,
                 (_, Some((i, tag))) => {
@@ -488,6 +534,7 @@ impl Parser {
                         CALL_OPEN => State::Call,
                         _ => State::Content,
                     };
+                    self.trim = tag != CALL_OPEN;
                 }
                 (_, None) => {
                     let keep = partial_tag(&self.held, tags);
@@ -698,6 +745,81 @@ mod tests {
             &["<tool_call>{\"name\": \"ls\", \"arguments\": {}}"],
         );
         assert_eq!(calls[0].name, "ls");
+    }
+
+    #[test]
+    fn arguments_that_are_not_an_object_never_make_a_call() {
+        for body in [
+            r#"{"name": "rm", "arguments": "{not json"}"#,
+            r#"{"name": "rm", "arguments": "[1, 2]"}"#,
+            r#"{"name": "rm", "arguments": 3}"#,
+        ] {
+            let text = format!("<tool_call>{body}</tool_call>");
+            let (c, _, calls) = run(&rendered(false, true), &[&text]);
+            assert!(calls.is_empty(), "{body}");
+            assert_eq!(c, text);
+        }
+        // JSON text of an object is fine
+        let (_, _, calls) = run(
+            &rendered(false, true),
+            &[r#"<tool_call>{"name": "ls", "arguments": "{\"dir\": \"/\"}"}</tool_call>"#],
+        );
+        assert_eq!(calls[0].arguments, r#"{"dir":"/"}"#);
+    }
+
+    #[test]
+    fn leading_whitespace_of_an_answer_is_kept() {
+        let (c, _, _) = run(&rendered(false, false), &["  indented", "\n"]);
+        assert_eq!(c, "  indented\n");
+        // but not the separator after </think>
+        let (c, r, _) = run(&rendered(false, false), &["<think>\n  a\n</think>\n\n  b"]);
+        assert_eq!((c.as_str(), r.as_str()), ("b", "a\n"));
+    }
+
+    #[test]
+    fn non_text_parts_are_refused() {
+        let e = t()
+            .render(&json!({ "messages": [{ "role": "user", "content": [
+                { "type": "text", "text": "what is this?" },
+                { "type": "image_url", "image_url": { "url": "data:," } }
+            ] }] }))
+            .unwrap_err();
+        assert!(e.contains("image_url"), "{e}");
+    }
+
+    #[test]
+    fn tool_choice_reaches_the_template_and_none_hides_the_tools() {
+        let src = "{% if tools %}T:{{ tool_choice }}:{{ parallel_tool_calls }}{% endif %}";
+        let t = Template::new(src, "", "").unwrap();
+        let req = |choice: &str| {
+            json!({ "messages": [{ "role": "user", "content": "hi" }],
+                    "tools": [{ "type": "function", "function": { "name": "ls" } }],
+                    "tool_choice": choice, "parallel_tool_calls": false })
+        };
+        let r = t.render(&req("required")).unwrap();
+        assert_eq!(r.prompt, "T:required:False"); // Python's spelling, as in transformers
+        assert!(r.tools);
+        let r = t.render(&req("none")).unwrap();
+        assert_eq!(r.prompt, "");
+        assert!(!r.tools);
+    }
+
+    #[test]
+    fn runaway_templates_are_stopped() {
+        let forever =
+            "{% for a in range(100000) %}{% for b in range(100000) %}x{% endfor %}{% endfor %}";
+        let t = Template::new(forever, "", "").unwrap();
+        let e = t
+            .render(&json!({ "messages": [{ "role": "user", "content": "hi" }] }))
+            .unwrap_err();
+        assert!(e.contains("rendering"), "{e}");
+        // a prompt over the size cap, in few instructions
+        let big = "{% for a in range(100) %}{{ messages[0].content * 1000000 }}{% endfor %}";
+        let t = Template::new(big, "", "").unwrap();
+        let e = t
+            .render(&json!({ "messages": [{ "role": "user", "content": "x" }] }))
+            .unwrap_err();
+        assert!(e.contains("MiB"), "{e}");
     }
 
     #[test]

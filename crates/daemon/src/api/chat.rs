@@ -33,8 +33,11 @@ pub fn openai_tool_call(c: &ToolCall, i: usize, base: &str) -> Value {
 }
 
 /// ollama's shape: `{function: {name, arguments}}` with arguments an object.
+/// The worker only reports calls whose arguments are a JSON object; should
+/// one not parse, its text is passed on rather than erased.
 pub fn ollama_tool_call(c: &ToolCall) -> Value {
-    let args: Value = serde_json::from_str(&c.arguments).unwrap_or_else(|_| json!({}));
+    let args: Value =
+        serde_json::from_str(&c.arguments).unwrap_or_else(|_| Value::String(c.arguments.clone()));
     json!({ "function": { "name": c.name, "arguments": args } })
 }
 
@@ -46,6 +49,21 @@ const OPENAI_PASSTHROUGH: &[&str] = &[
     "reasoning_effort",
     "chat_template_kwargs",
 ];
+
+/// Reasoning effort levels a request may ask for: OpenAI's, ollama's
+/// `think` levels, and "none"/"off" for no thinking (as llama-server).
+const EFFORTS: &[&str] = &["none", "off", "minimal", "low", "medium", "high"];
+
+fn check_effort(e: &str) -> Result<(), ApiError> {
+    if EFFORTS.contains(&e) {
+        Ok(())
+    } else {
+        Err(ApiError::bad_request(format!(
+            "unsupported reasoning effort {e:?}; use one of {}",
+            EFFORTS.join(", ")
+        )))
+    }
+}
 
 fn check_roles(messages: &[Value]) -> Result<(), ApiError> {
     if messages.is_empty() {
@@ -74,15 +92,24 @@ pub fn from_openai(body: &Map<String, Value>) -> Result<Value, ApiError> {
             if m["role"] == "developer" {
                 m["role"] = json!("system");
             }
-            m
+            // text parts only: anything else is refused, not dropped
+            if let Some(c) = m.get("content").filter(|c| c.is_array()) {
+                m["content"] = json!(super::content_text(c)?);
+            }
+            Ok(m)
         })
-        .collect();
+        .collect::<Result<_, ApiError>>()?;
     let mut out = Map::new();
     out.insert("messages".into(), Value::Array(messages));
     for k in OPENAI_PASSTHROUGH {
         if let Some(v) = body.get(*k).filter(|v| !v.is_null()) {
             out.insert((*k).into(), v.clone());
         }
+    }
+    match out.get("reasoning_effort") {
+        None => {}
+        Some(Value::String(e)) => check_effort(e)?,
+        Some(_) => return Err(ApiError::bad_request("reasoning_effort must be a string")),
     }
     Ok(Value::Object(out))
 }
@@ -97,6 +124,9 @@ pub fn from_ollama(
 ) -> Result<Value, ApiError> {
     check_roles(messages)?;
     let mut msgs = Vec::new();
+    // ids for calls that came without one: unique across the conversation,
+    // so a template pairing calls with results never sees two the same
+    let mut next_id = 0;
     for m in messages {
         let mut o = Map::new();
         o.insert("role".into(), m["role"].clone());
@@ -115,8 +145,7 @@ pub fn from_ollama(
         if let Some(calls) = m.get("tool_calls").and_then(Value::as_array) {
             let calls: Vec<Value> = calls
                 .iter()
-                .enumerate()
-                .map(|(i, c)| {
+                .map(|c| {
                     let f = &c["function"];
                     // ollama sends arguments as an object; OpenAI as text
                     let args = match &f["arguments"] {
@@ -128,7 +157,10 @@ pub fn from_ollama(
                         .get("id")
                         .and_then(Value::as_str)
                         .map(String::from)
-                        .unwrap_or_else(|| format!("call_{i}"));
+                        .unwrap_or_else(|| {
+                            next_id += 1;
+                            format!("call_{}", next_id - 1)
+                        });
                     json!({ "id": id, "type": "function", "function": { "name": f["name"], "arguments": args } })
                 })
                 .collect();
@@ -147,6 +179,7 @@ pub fn from_ollama(
             out.insert("enable_thinking".into(), json!(b));
         }
         Some(Value::String(level)) => {
+            check_effort(level)?;
             out.insert("reasoning_effort".into(), json!(level));
         }
         Some(_) => {
@@ -178,6 +211,18 @@ mod tests {
         assert!(r.get("temperature").is_none());
         let empty = json!({ "messages": [] });
         assert!(from_openai(empty.as_object().unwrap()).is_err());
+        let banana = json!({ "messages": [{ "role": "user", "content": "hi" }], "reasoning_effort": "banana" });
+        assert!(from_openai(banana.as_object().unwrap()).is_err());
+        let image = json!({ "messages": [{ "role": "user", "content": [
+            { "type": "text", "text": "what is this?" },
+            { "type": "image_url", "image_url": { "url": "data:," } }
+        ] }] });
+        assert!(from_openai(image.as_object().unwrap()).is_err());
+        let parts = json!({ "messages": [{ "role": "user", "content": [
+            { "type": "text", "text": "a" }, { "type": "text", "text": "b" }
+        ] }] });
+        let r = from_openai(parts.as_object().unwrap()).unwrap();
+        assert_eq!(r["messages"][0]["content"], "ab");
     }
 
     #[test]
@@ -201,6 +246,13 @@ mod tests {
         let r = from_ollama(&messages, None, Some(&json!("high"))).unwrap();
         assert_eq!(r["reasoning_effort"], "high");
         assert!(from_ollama(&messages, None, Some(&json!(3))).is_err());
+        assert!(from_ollama(&messages, None, Some(&json!("banana"))).is_err());
+        // a second round of calls gets ids of its own
+        let mut two = messages.clone();
+        two.push(messages[1].clone());
+        let r = from_ollama(&two, None, None).unwrap();
+        assert_eq!(r["messages"][1]["tool_calls"][0]["id"], "call_0");
+        assert_eq!(r["messages"][3]["tool_calls"][0]["id"], "call_1");
     }
 
     #[test]

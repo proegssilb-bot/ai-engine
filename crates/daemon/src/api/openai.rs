@@ -38,10 +38,12 @@ fn now() -> u64 {
         .unwrap_or(0)
 }
 
+/// A finished tool call wins over a length stop: the parser only reports
+/// complete calls, and the client has to act on them either way (#11).
 fn finish_reason(r: i32, tool_calls: bool) -> &'static str {
     match Reason::try_from(r).unwrap_or(Reason::Unspecified) {
-        Reason::Length | Reason::ContextFull => "length",
         _ if tool_calls => "tool_calls",
+        Reason::Length | Reason::ContextFull => "length",
         _ => "stop",
     }
 }
