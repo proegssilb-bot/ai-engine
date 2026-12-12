@@ -9,6 +9,7 @@ use aie_proto::worker::generate_request::Input;
 use aie_store::ModelRef;
 use axum::Json;
 use axum::body::Body as HttpBody;
+use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};
 use futures_util::StreamExt;
 use serde::Deserialize;
@@ -84,6 +85,7 @@ fn gen_options(
         stop: o.stop.unwrap_or_default(),
         n_ctx: o.num_ctx,
         keep_alive: keep_alive(ka, d.cfg.keep_alive)?,
+        session: None,
     })
 }
 
@@ -203,7 +205,11 @@ pub struct ChatReq {
     think: Option<Value>,
 }
 
-pub async fn chat(st: State, Body(r): Body<ChatReq>) -> Result<Response, ApiError> {
+pub async fn chat(
+    st: State,
+    headers: HeaderMap,
+    Body(r): Body<ChatReq>,
+) -> Result<Response, ApiError> {
     if r.messages.is_empty() {
         // ollama: an empty chat just loads the model
         let d = &st.0;
@@ -224,7 +230,8 @@ pub async fn chat(st: State, Body(r): Body<ChatReq>) -> Result<Response, ApiErro
     }
     // The model's own template, with tools and thinking (issue #11).
     let req = super::chat::from_ollama(&r.messages, r.tools.as_ref(), r.think.as_ref())?;
-    let o = gen_options(&st.0, r.options, &r.keep_alive)?;
+    let mut o = gen_options(&st.0, r.options, &r.keep_alive)?;
+    o.session = super::session_header(&headers);
     let wrap: Wrap = |model, parts, done| {
         let mut message = json!({ "role": "assistant" });
         if let (Value::Object(m), Value::Object(p)) = (&mut message, parts) {
@@ -261,10 +268,15 @@ pub struct GenerateReq {
     think: Option<Value>,
 }
 
-pub async fn generate(st: State, Body(r): Body<GenerateReq>) -> Result<Response, ApiError> {
+pub async fn generate(
+    st: State,
+    headers: HeaderMap,
+    Body(r): Body<GenerateReq>,
+) -> Result<Response, ApiError> {
     if r.prompt.is_empty() {
         return chat(
             st,
+            headers,
             Body(ChatReq {
                 model: r.model,
                 messages: vec![],
@@ -288,7 +300,8 @@ pub async fn generate(st: State, Body(r): Body<GenerateReq>) -> Result<Response,
         let req = super::chat::from_ollama(&messages, None, r.think.as_ref())?;
         Input::ChatJson(req.to_string())
     };
-    let o = gen_options(&st.0, r.options, &r.keep_alive)?;
+    let mut o = gen_options(&st.0, r.options, &r.keep_alive)?;
+    o.session = super::session_header(&headers);
     let wrap: Wrap = |model, parts, done| {
         let mut v = json!({ "model": model, "created_at": rfc3339(SystemTime::now()), "response": parts["content"], "done": false });
         if let Some(t) = parts.get("thinking") {
@@ -480,6 +493,8 @@ pub async fn ps(st: State) -> Json<Value> {
             "details": details(&w.model_path),
             "expires_at": w.expires_at().map(rfc3339).unwrap_or_else(|| "9999-12-31T23:59:59Z".into()),
             "context_length": w.n_ctx,
+            // which copy, when the placement serves several (#17)
+            "copy": w.copy,
         }));
     }
     Json(json!({ "models": list }))

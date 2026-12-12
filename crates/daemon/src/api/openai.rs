@@ -6,6 +6,7 @@ use aie_proto::worker::done::Reason;
 use aie_proto::worker::generate_event::Event;
 use aie_proto::worker::generate_request::Input;
 use axum::Json;
+use axum::http::HeaderMap;
 use axum::http::StatusCode;
 use axum::response::sse::{Event as SseEvent, Sse};
 use axum::response::{IntoResponse, Response};
@@ -29,6 +30,16 @@ fn error_body(e: &ApiError) -> Value {
 fn err(e: ApiError) -> Response {
     let code = StatusCode::from_u16(e.0).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     (code, Json(error_body(&e))).into_response()
+}
+
+/// OpenAI's `usage`, with the prompt tokens served from the cache (#18).
+fn usage(d: &aie_proto::worker::Done) -> Value {
+    json!({
+        "prompt_tokens": d.prompt_tokens,
+        "completion_tokens": d.completion_tokens,
+        "total_tokens": d.prompt_tokens + d.completion_tokens,
+        "prompt_tokens_details": { "cached_tokens": d.cached_tokens },
+    })
 }
 
 fn now() -> u64 {
@@ -72,9 +83,11 @@ pub struct Req {
     top_p: Option<f32>,
     seed: Option<i64>,
     stop: Option<Value>,
+    /// OpenAI's key for routing requests to the same prompt cache (#18).
+    prompt_cache_key: Option<String>,
 }
 
-fn options(d: &crate::Daemon, r: &Req) -> GenOptions {
+fn options(d: &crate::Daemon, r: &Req, headers: &HeaderMap) -> GenOptions {
     let mut s = default_sampling();
     if let Some(t) = r.temperature {
         s.temperature = t;
@@ -93,10 +106,14 @@ fn options(d: &crate::Daemon, r: &Req) -> GenOptions {
         stop: stop_list(r.stop.as_ref()),
         n_ctx: None,
         keep_alive: Some(d.cfg.keep_alive),
+        session: r
+            .prompt_cache_key
+            .clone()
+            .or_else(|| super::session_header(headers)),
     }
 }
 
-pub async fn chat(st: State, Body(body): Body<Value>) -> Response {
+pub async fn chat(st: State, headers: HeaderMap, Body(body): Body<Value>) -> Response {
     let r: Req = match serde_json::from_value(body.clone()) {
         Ok(r) => r,
         Err(e) => return err(ApiError::bad_request(format!("invalid request: {e}"))),
@@ -106,7 +123,7 @@ pub async fn chat(st: State, Body(body): Body<Value>) -> Response {
         Ok(v) => v,
         Err(e) => return err(e),
     };
-    let o = options(&st.0, &r);
+    let o = options(&st.0, &r, &headers);
     respond(
         st,
         r.model,
@@ -118,7 +135,7 @@ pub async fn chat(st: State, Body(body): Body<Value>) -> Response {
     .await
 }
 
-pub async fn completions(st: State, Body(r): Body<Req>) -> Response {
+pub async fn completions(st: State, headers: HeaderMap, Body(r): Body<Req>) -> Response {
     let prompt = match &r.prompt {
         Some(Value::String(s)) => s.clone(),
         Some(Value::Array(a)) if a.len() == 1 && a[0].is_string() => {
@@ -126,7 +143,7 @@ pub async fn completions(st: State, Body(r): Body<Req>) -> Response {
         }
         _ => return err(ApiError::bad_request("prompt must be a string")),
     };
-    let o = options(&st.0, &r);
+    let o = options(&st.0, &r, &headers);
     respond(st, r.model, Input::Prompt(prompt), o, r.stream, false).await
 }
 
@@ -204,7 +221,7 @@ async fn respond(
                         } else {
                             chunk(json!({ "index": 0, "text": "", "finish_reason": fin }))
                         };
-                        c["usage"] = json!({ "prompt_tokens": d.prompt_tokens, "completion_tokens": d.completion_tokens, "total_tokens": d.prompt_tokens + d.completion_tokens });
+                        c["usage"] = usage(&d);
                         out.push(c);
                     }
                     None => {}
@@ -236,7 +253,7 @@ async fn respond(
                     Err(e) => return err(e),
                 },
                 Some(Event::Done(d)) => {
-                    let usage = json!({ "prompt_tokens": d.prompt_tokens, "completion_tokens": d.completion_tokens, "total_tokens": d.prompt_tokens + d.completion_tokens });
+                    let usage = usage(&d);
                     let fin = finish_reason(d.reason, !calls.is_empty());
                     let choice = if chat {
                         let mut message = json!({ "role": "assistant", "content": text });
