@@ -10,6 +10,7 @@ use aie_proto::worker::{Chat, ChatMessage};
 use aie_store::ModelRef;
 use axum::Json;
 use axum::body::Body as HttpBody;
+use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};
 use futures_util::StreamExt;
 use serde::Deserialize;
@@ -85,6 +86,7 @@ fn gen_options(
         stop: o.stop.unwrap_or_default(),
         n_ctx: o.num_ctx,
         keep_alive: keep_alive(ka, d.cfg.keep_alive)?,
+        session: None,
     })
 }
 
@@ -172,7 +174,11 @@ pub struct ChatReq {
     keep_alive: Option<Value>,
 }
 
-pub async fn chat(st: State, Body(r): Body<ChatReq>) -> Result<Response, ApiError> {
+pub async fn chat(
+    st: State,
+    headers: HeaderMap,
+    Body(r): Body<ChatReq>,
+) -> Result<Response, ApiError> {
     let mut messages = Vec::new();
     for m in &r.messages {
         let role = m
@@ -202,7 +208,8 @@ pub async fn chat(st: State, Body(r): Body<ChatReq>) -> Result<Response, ApiErro
         }
         return Ok(Json(json!({ "model": res.name, "created_at": rfc3339(SystemTime::now()), "message": { "role": "assistant", "content": "" }, "done": true, "done_reason": if ka == Some(Duration::ZERO) { "unload" } else { "load" } })).into_response());
     }
-    let o = gen_options(&st.0, r.options, &r.keep_alive)?;
+    let mut o = gen_options(&st.0, r.options, &r.keep_alive)?;
+    o.session = super::session_header(&headers);
     let wrap: fn(&str, &str, Option<&Value>) -> Value = |model, text, done| {
         let mut v = json!({ "model": model, "created_at": rfc3339(SystemTime::now()), "message": { "role": "assistant", "content": text }, "done": false });
         if let Some(Value::Object(d)) = done {
@@ -234,10 +241,15 @@ pub struct GenerateReq {
     keep_alive: Option<Value>,
 }
 
-pub async fn generate(st: State, Body(r): Body<GenerateReq>) -> Result<Response, ApiError> {
+pub async fn generate(
+    st: State,
+    headers: HeaderMap,
+    Body(r): Body<GenerateReq>,
+) -> Result<Response, ApiError> {
     if r.prompt.is_empty() {
         return chat(
             st,
+            headers,
             Body(ChatReq {
                 model: r.model,
                 messages: vec![],
@@ -264,7 +276,8 @@ pub async fn generate(st: State, Body(r): Body<GenerateReq>) -> Result<Response,
         });
         Input::Chat(Chat { messages })
     };
-    let o = gen_options(&st.0, r.options, &r.keep_alive)?;
+    let mut o = gen_options(&st.0, r.options, &r.keep_alive)?;
+    o.session = super::session_header(&headers);
     let wrap: fn(&str, &str, Option<&Value>) -> Value = |model, text, done| {
         let mut v = json!({ "model": model, "created_at": rfc3339(SystemTime::now()), "response": text, "done": false });
         if let Some(Value::Object(d)) = done {
@@ -579,6 +592,8 @@ pub async fn ps(st: State) -> Json<Value> {
             "details": details(&w.model_path),
             "expires_at": w.expires_at().map(rfc3339).unwrap_or_else(|| "9999-12-31T23:59:59Z".into()),
             "context_length": w.n_ctx,
+            // which copy, when the placement serves several (#17)
+            "copy": w.copy,
         }));
     }
     Json(json!({ "models": list }))
