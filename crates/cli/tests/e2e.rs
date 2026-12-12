@@ -386,6 +386,12 @@ async fn serve_load_chat_place() {
         assert_eq!(code, 200, "{v}");
         assert_eq!(usage(&v).1, 0, "{v}");
     }
+    // a blank key is no session, not one that every such client shares
+    for _ in 0..2 {
+        let (code, v) = post(&c, &base, "/v1/chat/completions", chat(" ")).await;
+        assert_eq!(code, 200, "{v}");
+        assert_eq!(usage(&v).1, 0, "{v}");
+    }
     // unloading the model stops every copy
     let r = c
         .put(format!("{base}/api/aie/placement"))

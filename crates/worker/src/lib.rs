@@ -517,13 +517,20 @@ impl Worker for Service {
                 // Reuse the cache only within one client session: another
                 // client's could tell from cached_tokens how much of its
                 // prompt matched the last one.
-                {
-                    let mut owner = loaded2.cache_owner.lock().unwrap();
-                    if !reuses_cache(*owner, cache_key) {
-                        ctx.clear();
-                    }
-                    *owner = cache_key;
+                // `ctx` is ours alone here, so the owner can be read, the
+                // cache cleared and the owner set in separate steps: the lock
+                // isn't held while clearing, and the new owner is recorded
+                // only once the old content is gone.
+                let owner = &loaded2.cache_owner;
+                let lock = || {
+                    owner
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                };
+                if !reuses_cache(*lock(), cache_key) {
+                    ctx.clear();
                 }
+                *lock() = cache_key;
                 let g = ctx.generate(&prompt, max, &sampling, |t| {
                     let (out, hit) = scan.push(&utf8.push(&model.piece(t)));
                     if !out.is_empty()

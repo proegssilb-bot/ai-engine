@@ -226,8 +226,10 @@ impl Manager {
     }
 
     /// A client session's key for `model`, as sent to the worker so that
-    /// only that session's requests reuse each other's cache. Keyed with a
-    /// per-daemon random seed, so no client can pick another's key.
+    /// only that session's requests reuse each other's cache. The session
+    /// id is the client's own string, so it works like a shared secret: two
+    /// clients that send the same id share a cache. The per-daemon random
+    /// seed only keeps the key itself unpredictable.
     pub fn cache_key(&self, model: &str, session: &str) -> u64 {
         self.session_hash.hash_one((model, session))
     }
