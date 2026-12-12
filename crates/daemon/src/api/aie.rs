@@ -98,26 +98,37 @@ pub fn gpu_bytes(w: &Worker) -> u64 {
     let Ok(a) = anatomy(&w.model_path) else {
         return 0;
     };
-    let plan = serde_json::from_str::<Plan>(&w.status.plan_json).ok();
-    let report = serde_json::from_str::<Value>(&w.status.placement_json).ok();
-    weights_on_gpus(&a, plan.as_ref(), report.as_ref())
+    status_gpu_bytes(&a, &w.status)
 }
 
-/// See [`gpu_bytes`].
+/// [`gpu_bytes`] from a worker's status, as it reports it.
+fn status_gpu_bytes(a: &Anatomy, status: &aie_proto::worker::StatusReply) -> u64 {
+    let plan = serde_json::from_str::<Plan>(&status.plan_json).ok();
+    let report = serde_json::from_str::<Value>(&status.placement_json).ok();
+    weights_on_gpus(a, plan.as_ref(), report.as_ref())
+}
+
+/// See [`gpu_bytes`]. A weight the check found on a tier counts as
+/// measured, and so does one seen only through copies (host memory); one in
+/// a buffer outside the tiers, or not seen, counts per the plan.
 fn weights_on_gpus(a: &Anatomy, plan: Option<&Plan>, report: Option<&Value>) -> u64 {
     let measured = report
         .and_then(|r| r.get("weights"))
         .and_then(Value::as_object);
+    let planned_gpu = |name: &str| {
+        plan.and_then(|pl| pl.tensors.get(name))
+            .is_some_and(|t| matches!(t, Tier::Gpu(_)))
+    };
     a.parts
         .iter()
-        .filter(|p| match measured.and_then(|m| m.get(&p.name)) {
-            Some(w) => w
-                .get("Tier")
-                .and_then(|t| serde_json::from_value::<Tier>(t.clone()).ok())
-                .is_some_and(|t| matches!(t, Tier::Gpu(_))),
-            None => plan
-                .and_then(|pl| pl.tensors.get(&p.name))
-                .is_some_and(|t| matches!(t, Tier::Gpu(_))),
+        .filter(|p| {
+            let seen = measured.and_then(|m| m.get(&p.name));
+            match seen.and_then(|w| w.get("Tier")) {
+                Some(t) => serde_json::from_value::<Tier>(t.clone())
+                    .is_ok_and(|t| matches!(t, Tier::Gpu(_))),
+                None if seen.is_some_and(|w| w == "HostViaCopy") => false,
+                None => planned_gpu(&p.name),
+            }
         })
         .map(|p| p.bytes)
         .sum()
@@ -738,12 +749,12 @@ mod tests {
     #[test]
     fn gpu_bytes_follow_what_was_measured() {
         let a = anatomy();
-        // the plan says everything is on disk ...
+        // the plan puts a on disk and b and c on GPU 0 ...
         let plan = Plan {
             layer_home: vec![Tier::Ram],
             tensors: [
                 ("a".to_string(), Tier::Disk),
-                ("b".to_string(), Tier::Disk),
+                ("b".to_string(), Tier::Gpu(0)),
                 ("c".to_string(), Tier::Gpu(0)),
             ]
             .into(),
@@ -752,14 +763,26 @@ mod tests {
             allow_repack: false,
             host_node: None,
         };
-        // ... the check found a on GPU 1 and b in a host buffer, and never saw c
+        // ... the check found a on GPU 1, b in a buffer outside the tiers
+        // (so the plan's GPU 0 stands), and c only through copies (host)
         let report = json!({ "weights": {
             "a": { "Tier": { "Gpu": 1 } },
-            "b": { "Buffer": "CUDA_Host" },
+            "b": { "Buffer": "CUDA_Split" },
+            "c": "HostViaCopy",
         }});
-        assert_eq!(weights_on_gpus(&a, Some(&plan), Some(&report)), 10 + 40);
+        // through the worker's status, as `gpu_bytes` reads it
+        let status = aie_proto::worker::StatusReply {
+            plan_json: serde_json::to_string(&plan).unwrap(),
+            placement_json: report.to_string(),
+            ..Default::default()
+        };
+        assert_eq!(status_gpu_bytes(&a, &status), 10 + 20);
         // with no report, the plan is all there is
-        assert_eq!(weights_on_gpus(&a, Some(&plan), None), 40);
+        let status = aie_proto::worker::StatusReply {
+            placement_json: String::new(),
+            ..status
+        };
+        assert_eq!(status_gpu_bytes(&a, &status), 20 + 40);
         assert_eq!(weights_on_gpus(&a, None, None), 0);
     }
 }

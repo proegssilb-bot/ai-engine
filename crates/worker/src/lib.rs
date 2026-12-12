@@ -167,11 +167,14 @@ fn decide(cfg: &Config, anatomy: &aie_anatomy::Anatomy) -> Result<(Plan, Setting
 /// check found it on, and each layer at home on the GPU holding most of its
 /// attention and norm bytes (else in RAM). Also returns how many weights keep
 /// their predicted tier because the check never read them or found them in
-/// a buffer outside the planner's tiers (`CPU_REPACK`, say).
+/// a device buffer outside the planner's tiers.
 ///
-/// Host memory here is always the model file's mapping (llama.cpp's fit
-/// never asks for the RAM tier's pinned buffer), so a weight seen only
-/// through a run-time copy is on the disk tier.
+/// Host memory here is the model file's mapping (llama.cpp's fit never asks
+/// for the RAM tier's pinned buffer), so a weight seen only through a
+/// run-time copy is on the disk tier. A weight in a host buffer of
+/// llama.cpp's own (`CPU_REPACK`, `CUDA_Host`) is a copy held in RAM, and is
+/// counted there: it uses host memory that a placement check must not take
+/// for free.
 fn measured_plan(
     mut plan: Plan,
     report: &verify::Report,
@@ -186,6 +189,7 @@ fn measured_plan(
         let tier = match report.weights.get(&p.name) {
             Some(Where::Tier(t)) => *t,
             Some(Where::HostViaCopy) => Tier::Disk,
+            Some(Where::Buffer(b)) if host_buffer(b) => Tier::Ram,
             Some(Where::Buffer(_)) | None => {
                 unmeasured += 1;
                 continue;
@@ -204,6 +208,7 @@ fn measured_plan(
             let at = match report.weights.get(&p.name) {
                 Some(Where::Tier(Tier::Gpu(g))) => Tier::Gpu(*g),
                 Some(Where::Tier(_) | Where::HostViaCopy) => Tier::Ram,
+                Some(Where::Buffer(b)) if host_buffer(b) => Tier::Ram,
                 Some(Where::Buffer(_)) | None => continue,
             };
             *bytes.entry(at).or_default() += p.bytes;
@@ -214,6 +219,12 @@ fn measured_plan(
         }
     }
     (plan, unmeasured)
+}
+
+/// Whether a llama.cpp buffer, by name, is in host memory (`CPU`,
+/// `CPU_REPACK`, `CUDA_Host`) rather than on a device.
+fn host_buffer(name: &str) -> bool {
+    name.starts_with("CPU") || name.ends_with("_Host")
 }
 
 struct Loaded {
@@ -724,6 +735,7 @@ mod tests {
                 part("blk.1.rope_freqs", Subsystem::Other, Some(1), 10),
                 part("blk.1.ffn_up_exps", Subsystem::RoutedExperts, Some(1), 10),
                 part("blk.2.attn_q", Subsystem::Attention, Some(2), 10),
+                part("blk.2.ffn_up", Subsystem::DenseFfn, Some(2), 10),
                 part("output", Subsystem::OutputHead, None, 10),
             ],
         };
@@ -752,6 +764,7 @@ mod tests {
                 ("blk.1.rope_freqs", Where::Tier(Tier::Gpu(0))),
                 ("blk.1.ffn_up_exps", Where::Tier(Tier::Disk)),
                 ("blk.2.attn_q", Where::Buffer("CPU_REPACK".into())),
+                ("blk.2.ffn_up", Where::Buffer("CUDA_Split".into())),
             ]
             .into_iter()
             .map(|(n, w)| (n.to_string(), w))
@@ -763,11 +776,14 @@ mod tests {
         assert_eq!(plan.tensors["blk.0.attn_q"], Tier::Gpu(0));
         // seen only through a copy: the file mapping, since the fit never pins
         assert_eq!(plan.tensors["blk.0.ffn_up"], Tier::Disk);
-        // an unknown buffer and an unread weight keep the prediction, and say so
-        assert_eq!(plan.tensors["blk.2.attn_q"], Tier::Disk);
+        // a host buffer of llama.cpp's own (a repacked copy) is RAM it uses
+        assert_eq!(plan.tensors["blk.2.attn_q"], Tier::Ram);
+        // a device buffer outside the tiers and an unread weight keep the
+        // prediction, and say so
+        assert_eq!(plan.tensors["blk.2.ffn_up"], Tier::Disk);
         assert_eq!(plan.tensors["output"], Tier::Disk);
         assert_eq!(unmeasured, 2);
-        // layer 2's only measured weight is in an unknown buffer: predicted home
+        // layer 2's attention is in host memory: at home in RAM
         assert_eq!(plan.layer_home, vec![Tier::Gpu(0), Tier::Gpu(1), Tier::Ram]);
     }
 
