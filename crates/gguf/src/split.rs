@@ -35,8 +35,33 @@ pub fn part_paths(first: &Path, count: u32) -> Option<Vec<PathBuf>> {
     )
 }
 
+/// The most files a split model may have. gguf-split's smallest practical
+/// split size makes even a trillion-parameter model a few hundred files;
+/// the limit keeps a bogus `split.count` from making a request open
+/// thousands of files.
+pub const MAX_SPLITS: u64 = 1024;
+
+/// `(count, index)` from a header's split keys: `(1, 0)` for a file that
+/// isn't split. A part number without a count, or one out of range, is an
+/// error, so a later part can't pass for a whole model.
+fn split_keys(g: &Gguf, path: &Path) -> Result<(u64, u64), Error> {
+    let count = g.get(SPLIT_COUNT).map(|v| v.as_u64());
+    let no = g.get(SPLIT_NO).map(|v| v.as_u64());
+    let bad = |what: String| Error::Malformed(format!("{}: {what}", path.display()));
+    match (count, no) {
+        (None, None) => Ok((1, 0)),
+        (Some(Some(c)), None) if c <= 1 => Ok((1, 0)),
+        (Some(Some(c)), Some(Some(n))) if c >= 1 && n < c => Ok((c, n)),
+        (count, no) => Err(bad(format!(
+            "unusable split keys ({SPLIT_COUNT} {count:?}, {SPLIT_NO} {no:?})"
+        ))),
+    }
+}
+
 /// Read the headers of every file of the model whose first (or only) file is
 /// `first`. `check_len` as in [`Gguf::open`] (true) or [`Gguf::open_header`].
+/// Every file must agree on the number of files and be the part its name
+/// says.
 pub fn open_shards(first: &Path, check_len: bool) -> Result<Vec<Shard>, Error> {
     let open = |p: &Path| {
         if check_len {
@@ -46,24 +71,27 @@ pub fn open_shards(first: &Path, check_len: bool) -> Result<Vec<Shard>, Error> {
         }
     };
     let g = open(first)?;
-    let count = g.get_u64(SPLIT_COUNT).unwrap_or(1);
-    if count <= 1 {
+    let (count, no) = split_keys(&g, first)?;
+    if no != 0 {
+        return Err(Error::Malformed(format!(
+            "{} is part {} of {count} of a split model; open the first part",
+            first.display(),
+            no + 1
+        )));
+    }
+    if count == 1 {
         return Ok(vec![Shard {
             path: first.to_path_buf(),
             gguf: g,
         }]);
     }
-    if g.get_u64(SPLIT_NO).unwrap_or(0) != 0 {
+    if count > MAX_SPLITS {
         return Err(Error::Malformed(format!(
-            "{} is part {} of a split model; open the first part",
-            first.display(),
-            g.get_u64(SPLIT_NO).unwrap_or(0) + 1
+            "{}: {SPLIT_COUNT} is {count}, more than the {MAX_SPLITS} files supported",
+            first.display()
         )));
     }
-    let count = u32::try_from(count)
-        .ok()
-        .filter(|&c| c <= 99_999)
-        .ok_or_else(|| Error::Malformed(format!("{SPLIT_COUNT} is {count}")))?;
+    let count = count as u32;
     let paths = part_paths(first, count).ok_or_else(|| {
         Error::Malformed(format!(
             "{} says the model is split into {count} files, but isn't named like the first of them (NAME-00001-of-{count:05}.gguf)",
@@ -82,12 +110,14 @@ pub fn open_shards(first: &Path, check_len: bool) -> Result<Vec<Shard>, Error> {
                 p.display()
             ))
         })?;
-        if g.get_u64(SPLIT_NO) != Some(i as u64) {
+        let keys = split_keys(&g, p)?;
+        if keys != (u64::from(count), i as u64) {
             return Err(Error::Malformed(format!(
-                "{} should be part {} of the model, but says it is part {:?}",
+                "{} should be part {} of {count}, but says it is part {} of {}",
                 p.display(),
                 i + 1,
-                g.get_u64(SPLIT_NO).map(|n| n + 1)
+                keys.1 + 1,
+                keys.0
             )));
         }
         shards.push(Shard {

@@ -277,15 +277,30 @@ pub async fn generate(st: State, Body(r): Body<GenerateReq>) -> Result<Response,
 
 /// ollama's `details` for a model, from its GGUF header.
 pub fn details(path: &std::path::Path) -> Value {
-    // Every file of a split model: the later ones hold tensors too.
-    let Ok(shards) = aie_gguf::open_shards(path, false) else {
-        return json!({ "format": "gguf" });
+    // Every file of a split model: the later ones hold tensors too. A model
+    // that can't be read whole gets no details rather than partial ones;
+    // the reason goes to the daemon's log (loading it would fail the same way).
+    let shards = match aie_gguf::open_shards(path, false) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("details of {}: {e}", path.display());
+            return json!({ "format": "gguf" });
+        }
     };
     let g = &shards[0].gguf;
-    let tensors = || shards.iter().flat_map(|s| &s.gguf.tensors);
-    let params: u64 = tensors().map(|t| t.elements()).sum();
+    let mut seen = std::collections::HashSet::new();
+    let tensors: Vec<&aie_gguf::TensorInfo> = shards.iter().flat_map(|s| &s.gguf.tensors).collect();
+    if let Some(t) = tensors.iter().find(|t| !seen.insert(t.name.as_str())) {
+        eprintln!(
+            "details of {}: tensor {} appears in more than one file",
+            path.display(),
+            t.name
+        );
+        return json!({ "format": "gguf" });
+    }
+    let params: u64 = tensors.iter().map(|t| t.elements()).sum();
     let mut by_type: BTreeMap<String, u64> = BTreeMap::new();
-    for t in tensors() {
+    for t in &tensors {
         *by_type.entry(t.ty.to_string().to_uppercase()).or_default() += t.size;
     }
     let quant = by_type
