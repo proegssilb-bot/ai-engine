@@ -147,6 +147,8 @@ pub enum Stop {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Generation {
     pub prompt_tokens: usize,
+    /// Prompt tokens already in the cache from the previous request (#18).
+    pub reused_tokens: usize,
     pub tokens: Vec<Token>,
     pub stop: Stop,
     pub prefill: Duration,
@@ -155,7 +157,7 @@ pub struct Generation {
 
 impl Generation {
     pub fn prefill_tps(&self) -> f64 {
-        self.prompt_tokens as f64 / self.prefill.as_secs_f64().max(1e-9)
+        (self.prompt_tokens - self.reused_tokens) as f64 / self.prefill.as_secs_f64().max(1e-9)
     }
     pub fn decode_tps(&self) -> f64 {
         self.tokens.len().saturating_sub(1) as f64 / self.decode.as_secs_f64().max(1e-9)
@@ -166,6 +168,9 @@ impl Generation {
 pub struct Context {
     ptr: NonNull<sys::llama_context>,
     model: Arc<Model>,
+    /// The tokens in the KV cache, in order from position 0 (#18): the next
+    /// prompt that starts the same reuses them instead of decoding again.
+    cached: Vec<Token>,
 }
 
 // A context may move between threads but isn't shared.
@@ -200,7 +205,11 @@ impl Context {
             sys::llama_init_from_model(model.raw(), cp)
         };
         let ptr = NonNull::new(ptr).ok_or_else(|| Error::Context(crate::log::tail(8)))?;
-        Ok(Context { ptr, model })
+        Ok(Context {
+            ptr,
+            model,
+            cached: Vec::new(),
+        })
     }
 
     pub fn model(&self) -> &Arc<Model> {
@@ -226,6 +235,35 @@ impl Context {
         // SAFETY: `self.ptr` is the llama_context this value owns, created non-null in `new`
         // and freed only in Drop. The memory handle belongs to the context.
         unsafe { sys::llama_memory_clear(sys::llama_get_memory(self.ptr.as_ptr()), true) }
+        self.cached.clear();
+    }
+
+    /// Keep the first `n` cached tokens and drop the rest. False (and the
+    /// cache cleared) when the model's memory can't be cut there, e.g.
+    /// recurrent state, or a sliding window that has already let go of the
+    /// start.
+    fn keep(&mut self, n: usize) -> bool {
+        if n == 0 || n > self.cached.len() {
+            self.clear();
+            return n == 0;
+        }
+        let log = crate::log_read();
+        // SAFETY: `self.ptr` is the llama_context this value owns, created non-null in `new`
+        // and freed only in Drop. The memory handle belongs to the context. Both calls take
+        // plain integers (sequence 0, positions from `n` on, which fits i32 as n <= n_ctx).
+        let (cut, first) = unsafe {
+            let mem = sys::llama_get_memory(self.ptr.as_ptr());
+            let cut = sys::llama_memory_seq_rm(mem, 0, n as i32, -1);
+            (cut, sys::llama_memory_seq_pos_min(mem, 0))
+        };
+        // clear() takes the same lock, which a thread mustn't hold twice
+        drop(log);
+        if !cut || first != 0 {
+            self.clear();
+            return false;
+        }
+        self.cached.truncate(n);
+        true
     }
 
     /// Feed tokens, in batches of the context's batch size.
@@ -248,18 +286,23 @@ impl Context {
                 )
             };
             if r != 0 {
+                // what's in the cache now isn't known: start over next time
+                self.clear();
                 return Err(Error::Decode(match r {
                     1 => "no room in the KV cache (context full)".into(),
                     2 => "aborted".into(),
                     r => format!("llama_decode returned {r}: {}", crate::log::tail(4)),
                 }));
             }
+            self.cached.extend_from_slice(chunk);
         }
         Ok(())
     }
 
-    /// Generate from a fresh conversation. `on_token` gets each token and
-    /// returns false to stop.
+    /// Generate for `prompt`. The longest start it shares with what's in
+    /// the cache is reused rather than decoded again (#18); the rest is a
+    /// fresh conversation. `on_token` gets each token and returns false to
+    /// stop.
     pub fn generate(
         &mut self,
         prompt: &[Token],
@@ -277,10 +320,18 @@ impl Context {
                 self.n_ctx()
             )));
         }
-        self.clear();
+        // at least the last prompt token is decoded, for its logits
+        let shared = self
+            .cached
+            .iter()
+            .zip(prompt)
+            .take_while(|(a, b)| a == b)
+            .count()
+            .min(prompt.len() - 1);
+        let reused = if self.keep(shared) { shared } else { 0 };
         let sampler = Sampler::new(sampling);
         let t0 = Instant::now();
-        self.decode(prompt)?;
+        self.decode(&prompt[reused..])?;
         // After decode returns: it takes the same lock, and a thread mustn't
         // hold a read lock twice (a waiting writer would deadlock it).
         let _log = crate::log_read();
@@ -323,12 +374,15 @@ impl Context {
                 sys::llama_decode(self.ptr.as_ptr(), sys::llama_batch_get_one(&mut t, 1))
             };
             if r != 0 {
+                self.clear();
                 return Err(Error::Decode(format!("llama_decode returned {r}")));
             }
+            self.cached.push(t);
             pos += 1;
         }
         Ok(Generation {
             prompt_tokens: prompt.len(),
+            reused_tokens: reused,
             tokens: out,
             stop,
             prefill,

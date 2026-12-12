@@ -101,6 +101,9 @@ impl LoadSpec {
     }
 }
 
+/// Sessions remembered at once; past this the map starts over.
+const MAX_SESSIONS: usize = 4096;
+
 pub struct Manager {
     cfg: Config,
     /// Each model's running copies.
@@ -108,6 +111,8 @@ pub struct Manager {
     /// Loads happen one at a time: each needs to see the memory the previous one took.
     loading: Mutex<()>,
     seq: AtomicU64,
+    /// Which copy each (model, session) last used (#18).
+    sessions: StdMutex<HashMap<(String, String), u32>>,
     /// Start workers in a systemd user scope with swap forbidden: holds the
     /// RAM tier without root, mlock or a driver (spikes/memory, phase C).
     swap_free_scope: bool,
@@ -157,6 +162,7 @@ impl Manager {
             workers: Mutex::new(HashMap::new()),
             loading: Mutex::new(()),
             seq: AtomicU64::new(0),
+            sessions: StdMutex::new(HashMap::new()),
             swap_free_scope,
         })
     }
@@ -177,7 +183,43 @@ impl Manager {
         spec: &LoadSpec,
         keep_alive: Option<Duration>,
     ) -> Result<Lease, String> {
-        let w = self.get_or_load(spec).await?;
+        self.lease_for(spec, keep_alive, None).await
+    }
+
+    /// [`Manager::lease`] for a client session: it goes back to the copy
+    /// that served it last, whose cache holds its conversation (#18), even
+    /// if that copy is busy. A new session, or one whose copy is gone, gets
+    /// a copy as any request does.
+    pub async fn lease_for(
+        &self,
+        spec: &LoadSpec,
+        keep_alive: Option<Duration>,
+        session: Option<&str>,
+    ) -> Result<Lease, String> {
+        let key = session.map(|s| (spec.name.clone(), s.to_string()));
+        let sticky = key
+            .as_ref()
+            .and_then(|k| self.sessions.lock().unwrap().get(k).copied());
+        let held = match sticky {
+            Some(copy) => self
+                .alive(&spec.name)
+                .await
+                .into_iter()
+                .find(|w| w.copy == copy && w.n_ctx >= spec.n_ctx),
+            None => None,
+        };
+        let w = match held {
+            Some(w) => w,
+            None => self.get_or_load(spec).await?,
+        };
+        if let Some(k) = key {
+            let mut m = self.sessions.lock().unwrap();
+            // a bound on memory; sessions forgotten just pick a copy afresh
+            if m.len() >= MAX_SESSIONS && !m.contains_key(&k) {
+                m.clear();
+            }
+            m.insert(k, w.copy);
+        }
         w.active.fetch_add(1, Ordering::SeqCst);
         *w.keep_alive.lock().unwrap() = keep_alive;
         *w.last_used.lock().unwrap() = Instant::now();

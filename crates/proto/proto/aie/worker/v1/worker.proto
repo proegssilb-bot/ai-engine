@@ -104,6 +104,9 @@ message Done {
   uint32 completion_tokens = 3;
   uint64 prefill_ns = 4;
   uint64 decode_ns = 5;
+  // Of prompt_tokens, how many were already in the cache from the previous
+  // request and weren't decoded again (#18).
+  uint32 cached_tokens = 6;
 }
 
 message GenerateEvent {

@@ -178,6 +178,8 @@ struct Loaded {
 #[derive(Default)]
 struct Stats {
     requests: u64,
+    /// Prompt tokens decoded (not those reused from the cache), so the
+    /// prefill rate stays a rate.
     prompt_tokens: u64,
     completion_tokens: u64,
     prefill_ns: u64,
@@ -540,7 +542,7 @@ impl Worker for Service {
                 {
                     let mut s = loaded2.stats.lock().unwrap();
                     s.requests += 1;
-                    s.prompt_tokens += g.prompt_tokens as u64;
+                    s.prompt_tokens += (g.prompt_tokens - g.reused_tokens) as u64;
                     s.completion_tokens += g.tokens.len() as u64;
                     s.prefill_ns += g.prefill.as_nanos() as u64;
                     s.decode_ns += g.decode.as_nanos() as u64;
@@ -550,6 +552,7 @@ impl Worker for Service {
                 Ok::<_, aie_llama::Error>(pb::Done {
                     reason: reason as i32,
                     prompt_tokens: g.prompt_tokens as u32,
+                    cached_tokens: g.reused_tokens as u32,
                     completion_tokens: g.tokens.len() as u32,
                     prefill_ns: g.prefill.as_nanos() as u64,
                     decode_ns: g.decode.as_nanos() as u64,
