@@ -509,6 +509,12 @@ impl Worker for Service {
         let prompt = model
             .tokenize(&text, true)
             .map_err(|e| Status::invalid_argument(e.to_string()))?;
+        // Refuse an oversized prompt here, before the stream starts, so the
+        // daemon can answer with a client error instead of a stream that
+        // fails (issue #13). Context::generate keeps its own check.
+        if let Some(e) = context_overflow(prompt.len(), self.0.status.n_ctx) {
+            return Err(e);
+        }
         let max = if req.max_tokens == 0 {
             u32::MAX as usize
         } else {
@@ -593,6 +599,16 @@ impl Worker for Service {
     }
 }
 
+/// `OutOfRange` when a prompt of `prompt_len` tokens leaves no room to
+/// generate in a context of `n_ctx`.
+fn context_overflow(prompt_len: usize, n_ctx: u32) -> Option<Status> {
+    (prompt_len >= n_ctx as usize).then(|| {
+        Status::out_of_range(format!(
+            "prompt is {prompt_len} tokens, context is {n_ctx}; shorten the conversation or load the model with a larger n_ctx"
+        ))
+    })
+}
+
 /// Load, then serve on `socket` until the process is killed.
 pub async fn run(cfg: Config, socket: &Path) -> Result<(), String> {
     // The worker's stderr is its log file (logs/<model>.log): keep
@@ -658,5 +674,18 @@ mod tests {
             w,
             ["CUDA0: 5.7 of 31.7 GiB free at load (26.0 GiB already in use or reserved)"]
         );
+    }
+
+    #[test]
+    fn a_prompt_must_leave_room_to_generate() {
+        assert!(context_overflow(7, 8).is_none());
+        for len in [8, 9, 130_368] {
+            let s = context_overflow(len, 8).expect("overflow");
+            assert_eq!(s.code(), tonic::Code::OutOfRange);
+            assert!(
+                s.message()
+                    .starts_with(&format!("prompt is {len} tokens, context is 8"))
+            );
+        }
     }
 }
