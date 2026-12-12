@@ -61,6 +61,10 @@ pub struct Template {
     env: Environment<'static>,
     bos: String,
     eos: String,
+    /// Whether the template has an "off" reasoning effort (Qwen 4): then
+    /// thinking off is passed as `reasoning_effort: "off"` too. Templates
+    /// whose efforts are only levels (gpt-oss) never get "off".
+    effort_off: bool,
 }
 
 /// A rendered conversation.
@@ -354,10 +358,13 @@ impl Template {
         env.set_fuel(Some(MAX_TEMPLATE_FUEL));
         env.add_template_owned(TEMPLATE, source.to_string())
             .map_err(|e| format!("the chat template doesn't parse: {e}"))?;
+        let effort_off = source.contains("reasoning_effort")
+            && (source.contains("'off'") || source.contains("\"off\""));
         Ok(Template {
             env,
             bos: bos.into(),
             eos: eos.into(),
+            effort_off,
         })
     }
 
@@ -402,17 +409,30 @@ impl Template {
         ctx.insert("add_generation_prompt".into(), json!(true));
         ctx.insert("bos_token".into(), json!(self.bos));
         ctx.insert("eos_token".into(), json!(self.eos));
-        // "none"/"off" mean no thinking (llama-server does the same). Off is
-        // said both ways templates read it: `enable_thinking` (Qwen 3) and
-        // `reasoning_effort: "off"` (Qwen 4), whichever way it was asked.
-        let effort = req.get("reasoning_effort").and_then(Json::as_str);
-        let enable = req.get("enable_thinking").and_then(Json::as_bool);
-        let off = matches!(effort, Some("none" | "off")) || enable == Some(false);
+        // Thinking, from the request or its `chat_template_kwargs` (already
+        // in ctx): an explicit `enable_thinking` decides; otherwise a
+        // "none"/"off" effort turns it off (as llama-server does).
+        let top = |k: &str| req.get(k).filter(|v| !v.is_null()).cloned();
+        let enable = top("enable_thinking")
+            .or_else(|| ctx.get("enable_thinking").cloned())
+            .and_then(|v| v.as_bool());
+        let effort = top("reasoning_effort")
+            .or_else(|| ctx.get("reasoning_effort").cloned())
+            .and_then(|v| v.as_str().map(str::to_string));
+        let off = match enable {
+            Some(b) => !b,
+            None => matches!(effort.as_deref(), Some("none" | "off")),
+        };
+        ctx.remove("reasoning_effort");
         if off {
+            // said both ways templates read it, where the template has an
+            // "off" effort (Qwen 4); others keep their own default effort
             ctx.insert("enable_thinking".into(), json!(false));
-            ctx.insert("reasoning_effort".into(), json!("off"));
+            if self.effort_off {
+                ctx.insert("reasoning_effort".into(), json!("off"));
+            }
         } else {
-            if let Some(e) = effort {
+            if let Some(e) = effort.filter(|e| !matches!(e.as_str(), "none" | "off")) {
                 ctx.insert("reasoning_effort".into(), json!(e));
             }
             if let Some(b) = enable {
@@ -774,8 +794,11 @@ mod tests {
             json!({ "messages": msgs, "reasoning_effort": "none" }),
             json!({ "messages": msgs, "reasoning_effort": "off" }),
             json!({ "messages": msgs, "enable_thinking": false }),
-            // off wins over an effort level
+            // an explicit switch decides over an effort level
             json!({ "messages": msgs, "enable_thinking": false, "reasoning_effort": "high" }),
+            // the llama-server way, through the kwargs
+            json!({ "messages": msgs, "chat_template_kwargs": { "enable_thinking": false } }),
+            json!({ "messages": msgs, "chat_template_kwargs": { "reasoning_effort": "none" } }),
         ] {
             assert_eq!(t.render(&off).unwrap().prompt, "OFF", "{off}");
         }
@@ -783,6 +806,24 @@ mod tests {
             .render(&json!({ "messages": msgs, "reasoning_effort": "xhigh" }))
             .unwrap();
         assert_eq!(r.prompt, "xhigh");
+        // enable_thinking true still wins over an effort of none
+        let r = t
+            .render(
+                &json!({ "messages": msgs, "enable_thinking": true, "reasoning_effort": "none" }),
+            )
+            .unwrap();
+        assert_eq!(r.prompt, "");
+        // a template whose efforts are only levels keeps its own default
+        let levels = Template::new(
+            "Reasoning: {{ reasoning_effort | default('medium') }}",
+            "",
+            "",
+        )
+        .unwrap();
+        let r = levels
+            .render(&json!({ "messages": msgs, "reasoning_effort": "none" }))
+            .unwrap();
+        assert_eq!(r.prompt, "Reasoning: medium");
     }
 
     #[test]
