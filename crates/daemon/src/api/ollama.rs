@@ -349,7 +349,8 @@ pub async fn show(st: State, Body(r): Body<ModelReq>) -> Result<Json<Value>, Api
         };
         info.insert(k.clone(), jv);
     }
-    let parameters = st.0.defaults.get(&res).ollama_text();
+    // from the header read above, not a second read
+    let parameters = crate::sampling::with_header(&res, &g).ollama_text();
     let template = g
         .get_str("tokenizer.chat_template")
         .unwrap_or("")

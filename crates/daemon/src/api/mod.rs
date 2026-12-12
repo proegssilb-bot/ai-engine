@@ -6,7 +6,6 @@ pub mod openai;
 pub mod ui;
 
 use crate::{ApiError, Daemon};
-use aie_proto::worker::Sampling;
 use axum::Router;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
@@ -76,18 +75,6 @@ impl IntoResponse for ApiError {
     }
 }
 
-/// Sampling for a model that sets none: llama.cpp's own defaults
-/// (`common_params_sampling`), which is what #15 asks for.
-pub fn default_sampling() -> Sampling {
-    Sampling {
-        temperature: 0.8,
-        top_k: 40,
-        top_p: 0.95,
-        min_p: 0.05,
-        seed: u32::MAX,
-    }
-}
-
 /// Text of a message's `content`: a string, or OpenAI's array of parts
 /// (text parts joined; other kinds rejected).
 pub fn content_text(v: &serde_json::Value) -> Result<String, ApiError> {
@@ -126,18 +113,4 @@ pub fn session_header(h: &axum::http::HeaderMap) -> Option<String> {
         .map(str::trim)
         .filter(|v| !v.is_empty())
         .map(String::from)
-}
-
-/// `stop` as a string or a list of strings. `None` when it is absent (or
-/// null), so the model's defaults apply; an explicit `[]` stays empty.
-pub fn stop_list(v: Option<&serde_json::Value>) -> Option<Vec<String>> {
-    match v {
-        Some(serde_json::Value::String(s)) => Some(vec![s.clone()]),
-        Some(serde_json::Value::Array(a)) => Some(
-            a.iter()
-                .filter_map(|x| x.as_str().map(String::from))
-                .collect(),
-        ),
-        _ => None,
-    }
 }

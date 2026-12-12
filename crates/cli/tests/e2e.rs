@@ -117,6 +117,19 @@ async fn serve_load_chat_place() {
         v["error"]["message"].as_str().unwrap().contains("n = 2"),
         "{v}"
     );
+    // a negative n and a malformed stop get the same 400
+    for bad in [
+        json!({ "n": -1 }),
+        json!({ "stop": 5 }),
+        json!({ "stop": [1] }),
+    ] {
+        let mut req = json!({ "model": MODEL, "messages": [{ "role": "user", "content": "Hi" }] });
+        req.as_object_mut()
+            .unwrap()
+            .extend(bad.as_object().unwrap().clone());
+        let (code, v) = post(&c, &base, "/v1/chat/completions", req).await;
+        assert_eq!(code, 400, "{bad}: {v}");
+    }
 
     // A prompt longer than the context (2048) is the client's error, with
     // OpenAI's code, and is refused before a stream starts (issue #13).

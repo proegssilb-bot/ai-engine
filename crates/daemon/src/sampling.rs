@@ -12,6 +12,35 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::SystemTime;
 
+/// Sampling for a model that sets none: llama.cpp's own defaults
+/// (`common_params_sampling`), which is what #15 asks for.
+pub fn default_sampling() -> Sampling {
+    Sampling {
+        temperature: 0.8,
+        top_k: 40,
+        top_p: 0.95,
+        min_p: 0.05,
+        seed: u32::MAX,
+    }
+}
+
+/// `stop` as a string or a list of strings. `Ok(None)` when it is absent
+/// (or null), so the model's defaults apply; an explicit `[]` stays empty.
+/// Anything else is an error, rather than quietly standing for "absent".
+pub fn stop_list(v: Option<&Value>) -> Result<Option<Vec<String>>, String> {
+    match v {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(vec![s.clone()])),
+        Some(Value::Array(a)) => a
+            .iter()
+            .map(|x| x.as_str().map(String::from))
+            .collect::<Option<Vec<_>>>()
+            .map(Some)
+            .ok_or_else(|| "stop must be a string or a list of strings".to_string()),
+        Some(_) => Err("stop must be a string or a list of strings".to_string()),
+    }
+}
+
 /// Sampling fields a request set; `None` = up to the model.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Requested {
@@ -29,7 +58,7 @@ pub struct ModelDefaults(pub BTreeMap<String, Value>);
 
 impl ModelDefaults {
     fn f32(&self, k: &str) -> Option<f32> {
-        self.0.get(k)?.as_f64().map(|v| v as f32)
+        finite_f32(self.0.get(k)?)
     }
 
     fn i32(&self, k: &str) -> Option<i32> {
@@ -38,13 +67,16 @@ impl ModelDefaults {
 
     /// `stop` as the model gives it: one string or a list.
     pub fn stop(&self) -> Vec<String> {
-        crate::api::stop_list(self.0.get("stop")).unwrap_or_default()
+        stop_list(self.0.get("stop"))
+            .ok()
+            .flatten()
+            .unwrap_or_default()
     }
 
     /// The sampling a request gets: its own fields, then these, then
-    /// llama.cpp's defaults ([`crate::api::default_sampling`]).
+    /// llama.cpp's defaults ([`default_sampling`]).
     pub fn apply(&self, r: &Requested) -> Sampling {
-        let base = crate::api::default_sampling();
+        let base = default_sampling();
         Sampling {
             temperature: r
                 .temperature
@@ -104,13 +136,21 @@ pub fn from_gguf(g: &aie_gguf::Gguf) -> BTreeMap<String, Value> {
         .collect()
 }
 
-/// Whether a registry value has the type its option needs. Options this
-/// doesn't use pass as they are (they're only shown).
+/// A number as a finite f32; `None` for one too large for it.
+fn finite_f32(v: &Value) -> Option<f32> {
+    let f = v.as_f64()? as f32;
+    f.is_finite().then_some(f)
+}
+
+/// Whether a registry value has the type, and range, its option needs, so
+/// that one the sampler can't use never hides a usable GGUF value. Options
+/// this doesn't use pass as they are (they're only shown).
 fn usable(key: &str, v: &Value) -> bool {
     match key {
-        "temperature" | "top_p" | "min_p" => v.is_number(),
-        "top_k" | "seed" => v.is_i64() || v.is_u64(),
-        "stop" => v.is_string() || v.as_array().is_some_and(|a| a.iter().all(Value::is_string)),
+        "temperature" | "top_p" | "min_p" => finite_f32(v).is_some(),
+        "top_k" => v.as_i64().is_some_and(|k| i32::try_from(k).is_ok()),
+        "seed" => v.as_i64().is_some_and(|k| u32::try_from(k).is_ok()),
+        "stop" => matches!(stop_list(Some(v)), Ok(Some(_))),
         _ => true,
     }
 }
@@ -137,19 +177,31 @@ type Stamp = (Option<PathBuf>, u64, u64, i64, i64, Option<SystemTime>);
 /// Defaults read from a GGUF, and the file as it was when read.
 type Entry = (Stamp, BTreeMap<String, Value>);
 
+/// Files whose defaults are kept; past this the cache starts over. Requests
+/// may name any GGUF by path, so this bounds what they can make it hold.
+const CACHE_FILES: usize = 256;
+
 /// Reads each model's GGUF header once, until the file changes.
 #[derive(Default)]
 pub struct Cache(Mutex<HashMap<PathBuf, Entry>>);
+
+/// A resolved model's defaults from a header the caller already read.
+pub fn with_header(r: &Resolved, g: &aie_gguf::Gguf) -> ModelDefaults {
+    merge(&registry(r), from_gguf(g))
+}
+
+fn registry(r: &Resolved) -> BTreeMap<String, Value> {
+    r.manifest
+        .as_ref()
+        .map(|m| m.params.clone())
+        .unwrap_or_default()
+}
 
 impl Cache {
     /// A resolved model's defaults. A header that can't be read gives none
     /// from the GGUF (the load will report the problem).
     pub fn get(&self, r: &Resolved) -> ModelDefaults {
-        let registry = r
-            .manifest
-            .as_ref()
-            .map(|m| m.params.clone())
-            .unwrap_or_default();
+        let registry = registry(r);
         use std::os::unix::fs::MetadataExt;
         let meta = std::fs::metadata(&r.path).ok();
         let stamp: Stamp = (
@@ -160,8 +212,10 @@ impl Cache {
             meta.as_ref().map_or(0, |m| m.ctime_nsec()),
             meta.as_ref().and_then(|m| m.modified().ok()),
         );
+        // keyed by the file it really is, so aliases of one file share an entry
+        let key = stamp.0.clone().unwrap_or_else(|| r.path.clone());
         let mut cache = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((seen, d)) = cache.get(&r.path)
+        if let Some((seen, d)) = cache.get(&key)
             && *seen == stamp
         {
             return merge(&registry, d.clone());
@@ -169,7 +223,10 @@ impl Cache {
         let gguf = aie_gguf::Gguf::open_header(&r.path)
             .map(|g| from_gguf(&g))
             .unwrap_or_default();
-        cache.insert(r.path.clone(), (stamp, gguf.clone()));
+        if cache.len() >= CACHE_FILES && !cache.contains_key(&key) {
+            cache.clear();
+        }
+        cache.insert(key, (stamp, gguf.clone()));
         merge(&registry, gguf)
     }
 }
@@ -202,11 +259,34 @@ mod tests {
         assert_eq!((s.temperature, s.top_k, s.top_p, s.seed), (0.0, 5, 0.95, 7));
         // a model with no defaults: llama.cpp's
         let s = ModelDefaults::default().apply(&Requested::default());
-        let o = crate::api::default_sampling();
         assert_eq!(
-            (s.temperature, s.top_k, s.top_p, s.min_p),
-            (o.temperature, o.top_k, o.top_p, o.min_p)
+            (s.temperature, s.top_k, s.top_p, s.min_p, s.seed),
+            (0.8, 40, 0.95, 0.05, u32::MAX)
         );
+    }
+
+    #[test]
+    fn stop_is_a_string_or_strings_or_absent() {
+        assert_eq!(stop_list(None), Ok(None));
+        assert_eq!(stop_list(Some(&Value::Null)), Ok(None));
+        assert_eq!(stop_list(Some(&json!("x"))), Ok(Some(vec!["x".into()])));
+        assert_eq!(stop_list(Some(&json!([]))), Ok(Some(vec![])));
+        assert!(stop_list(Some(&json!(5))).is_err());
+        assert!(stop_list(Some(&json!([1]))).is_err());
+        assert!(stop_list(Some(&json!(["a", 1]))).is_err());
+    }
+
+    #[test]
+    fn registry_values_the_sampler_cant_use_keep_the_gguf_ones() {
+        let gguf: BTreeMap<String, Value> =
+            serde_json::from_value(json!({ "top_k": 20, "temperature": 0.6, "seed": 1 })).unwrap();
+        let registry: BTreeMap<String, Value> = serde_json::from_value(
+            json!({ "top_k": 3_000_000_000_u64, "temperature": 1e300, "seed": -1 }),
+        )
+        .unwrap();
+        let d = merge(&registry, gguf);
+        let s = d.apply(&Requested::default());
+        assert_eq!((s.top_k, s.temperature, s.seed), (20, 0.6, 1));
     }
 
     #[test]
