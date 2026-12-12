@@ -277,12 +277,15 @@ pub async fn generate(st: State, Body(r): Body<GenerateReq>) -> Result<Response,
 
 /// ollama's `details` for a model, from its GGUF header.
 pub fn details(path: &std::path::Path) -> Value {
-    let Ok(g) = aie_gguf::Gguf::open_header(path) else {
+    // Every file of a split model: the later ones hold tensors too.
+    let Ok(shards) = aie_gguf::open_shards(path, false) else {
         return json!({ "format": "gguf" });
     };
-    let params: u64 = g.tensors.iter().map(|t| t.elements()).sum();
+    let g = &shards[0].gguf;
+    let tensors = || shards.iter().flat_map(|s| &s.gguf.tensors);
+    let params: u64 = tensors().map(|t| t.elements()).sum();
     let mut by_type: BTreeMap<String, u64> = BTreeMap::new();
-    for t in &g.tensors {
+    for t in tensors() {
         *by_type.entry(t.ty.to_string().to_uppercase()).or_default() += t.size;
     }
     let quant = by_type

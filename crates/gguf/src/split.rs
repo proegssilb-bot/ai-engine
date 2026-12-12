@@ -1,0 +1,119 @@
+//! Models split across several GGUF files (`NAME-00001-of-00003.gguf`), as
+//! llama.cpp's `gguf-split` writes them and Hugging Face repos ship anything
+//! over a few tens of GB. Each file is a complete GGUF with its own header
+//! and tensor table; the first one carries the model's metadata, and every
+//! one says how many there are (`split.count`) and which it is (`split.no`,
+//! from 0). llama.cpp loads the rest from the first file's name, so the
+//! files must sit side by side under their original names.
+
+use crate::{Error, Gguf};
+use std::path::{Path, PathBuf};
+
+/// Metadata key: how many files the model is split into.
+pub const SPLIT_COUNT: &str = "split.count";
+/// Metadata key: which file this is, from 0.
+pub const SPLIT_NO: &str = "split.no";
+
+/// One file of a model and its header.
+#[derive(Clone, Debug)]
+pub struct Shard {
+    pub path: PathBuf,
+    pub gguf: Gguf,
+}
+
+/// The file names of a split model's parts, from its first part's path:
+/// `X-00001-of-00003.gguf` gives `X-00001-…`, `X-00002-…`, `X-00003-of-00003.gguf`
+/// (llama.cpp's `llama_split_path` format). `None` if `first` isn't named
+/// like the first of `count` parts.
+pub fn part_paths(first: &Path, count: u32) -> Option<Vec<PathBuf>> {
+    let name = first.file_name()?.to_str()?;
+    let prefix = name.strip_suffix(&format!("-00001-of-{count:05}.gguf"))?;
+    Some(
+        (1..=count)
+            .map(|i| first.with_file_name(format!("{prefix}-{i:05}-of-{count:05}.gguf")))
+            .collect(),
+    )
+}
+
+/// Read the headers of every file of the model whose first (or only) file is
+/// `first`. `check_len` as in [`Gguf::open`] (true) or [`Gguf::open_header`].
+pub fn open_shards(first: &Path, check_len: bool) -> Result<Vec<Shard>, Error> {
+    let open = |p: &Path| {
+        if check_len {
+            Gguf::open(p)
+        } else {
+            Gguf::open_header(p)
+        }
+    };
+    let g = open(first)?;
+    let count = g.get_u64(SPLIT_COUNT).unwrap_or(1);
+    if count <= 1 {
+        return Ok(vec![Shard {
+            path: first.to_path_buf(),
+            gguf: g,
+        }]);
+    }
+    if g.get_u64(SPLIT_NO).unwrap_or(0) != 0 {
+        return Err(Error::Malformed(format!(
+            "{} is part {} of a split model; open the first part",
+            first.display(),
+            g.get_u64(SPLIT_NO).unwrap_or(0) + 1
+        )));
+    }
+    let count = u32::try_from(count)
+        .ok()
+        .filter(|&c| c <= 99_999)
+        .ok_or_else(|| Error::Malformed(format!("{SPLIT_COUNT} is {count}")))?;
+    let paths = part_paths(first, count).ok_or_else(|| {
+        Error::Malformed(format!(
+            "{} says the model is split into {count} files, but isn't named like the first of them (NAME-00001-of-{count:05}.gguf)",
+            first.display()
+        ))
+    })?;
+    let mut shards = vec![Shard {
+        path: first.to_path_buf(),
+        gguf: g,
+    }];
+    for (i, p) in paths.iter().enumerate().skip(1) {
+        let g = open(p).map_err(|e| {
+            Error::Malformed(format!(
+                "part {} of {count} of the model, {}: {e}",
+                i + 1,
+                p.display()
+            ))
+        })?;
+        if g.get_u64(SPLIT_NO) != Some(i as u64) {
+            return Err(Error::Malformed(format!(
+                "{} should be part {} of the model, but says it is part {:?}",
+                p.display(),
+                i + 1,
+                g.get_u64(SPLIT_NO).map(|n| n + 1)
+            )));
+        }
+        shards.push(Shard {
+            path: p.clone(),
+            gguf: g,
+        });
+    }
+    Ok(shards)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn part_names_follow_llama_cpp() {
+        let p = part_paths(Path::new("/m/Qwen4-35B-UD-Q4_K_XL-00001-of-00002.gguf"), 2).unwrap();
+        assert_eq!(
+            p,
+            [
+                PathBuf::from("/m/Qwen4-35B-UD-Q4_K_XL-00001-of-00002.gguf"),
+                PathBuf::from("/m/Qwen4-35B-UD-Q4_K_XL-00002-of-00002.gguf"),
+            ]
+        );
+        assert_eq!(part_paths(Path::new("/m/x-00002-of-00002.gguf"), 2), None);
+        assert_eq!(part_paths(Path::new("/m/x-00001-of-00003.gguf"), 2), None);
+        assert_eq!(part_paths(Path::new("/m/x.gguf"), 2), None);
+    }
+}
