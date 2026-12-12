@@ -243,6 +243,16 @@ impl Anatomy {
             )));
         }
         let layers = layers as u32;
+        // The last `nextn_predict_layers` blocks are multi-token-prediction
+        // heads (GLM 4.5, Qwen3-Next, Qwen 4). llama.cpp loads them only for
+        // speculative decoding, which this engine doesn't ask for, and
+        // doesn't count them as layers; neither does the anatomy, so their
+        // tensors are left out of the parts, the plan and the estimates.
+        let nextn = key("nextn_predict_layers")
+            .unwrap_or(0)
+            .min(u64::from(layers)) as u32;
+        let all_layers = layers;
+        let layers = layers - nextn;
 
         let moe = match (key("expert_count"), key("expert_used_count")) {
             (Some(e), Some(u)) if e > 0 => Some(MoeShape {
@@ -261,6 +271,12 @@ impl Anatomy {
             let (subsystem, layer) = classify(&t.name);
             if let Some(l) = layer
                 && l >= layers
+                && l < all_layers
+            {
+                continue;
+            }
+            if let Some(l) = layer
+                && l >= layers
             {
                 return Err(Error::LayerOutOfRange {
                     tensor: t.name.clone(),
@@ -277,7 +293,7 @@ impl Anatomy {
             });
         }
 
-        let (kv, kv_heads_by_layer) = match kv_layout(g, layers, &parts)? {
+        let (kv, kv_heads_by_layer) = match kv_layout(g, layers, all_layers, &parts)? {
             Some((shape, by_layer)) => (Some(shape), by_layer),
             None => (None, Vec::new()),
         };
@@ -403,7 +419,14 @@ fn layer_has_kv(names: &[&str]) -> bool {
 /// layer: a table that's missing layers (a partial header, the first file
 /// of a split model) says nothing about the missing ones, so then every
 /// layer keeps its cache.
-fn kv_layout(g: &Gguf, layers: u32, parts: &[Part]) -> Result<Option<(KvShape, Vec<u32>)>, Error> {
+/// A per-layer array may also have an entry for every block, MTP heads
+/// included (`all_layers`); only the first `layers` count.
+fn kv_layout(
+    g: &Gguf,
+    layers: u32,
+    all_layers: u32,
+    parts: &[Part],
+) -> Result<Option<(KvShape, Vec<u32>)>, Error> {
     let key = |s: &str| g.arch_u64(s);
     let Some(arch) = g.architecture() else {
         return Ok(None);
@@ -416,13 +439,14 @@ fn kv_layout(g: &Gguf, layers: u32, parts: &[Part]) -> Result<Option<(KvShape, V
     let kv_key = g.get(&kv_name);
     let by_layer: Vec<u32> = match kv_key.and_then(|v| v.as_array()) {
         Some(a) => {
-            if a.len() != layers as usize {
+            if a.len() != layers as usize && a.len() != all_layers as usize {
                 return Err(Error::BadMetadata(format!(
                     "{kv_name} has {} entries for {layers} layers",
                     a.len()
                 )));
             }
             a.iter()
+                .take(layers as usize)
                 .map(|v| v.as_u64().and_then(|h| u32::try_from(h).ok()))
                 .collect::<Option<Vec<u32>>>()
                 .ok_or_else(|| Error::BadMetadata(format!("{kv_name} has a non-integer entry")))?
