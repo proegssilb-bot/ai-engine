@@ -287,12 +287,20 @@ impl Daemon {
             max_tokens: o.max_tokens,
             stop: o.stop,
         };
-        let stream = client
-            .generate(req)
-            .await
-            .map_err(|s| ApiError::from_worker(&s))?
-            .into_inner();
         let unload_after = o.keep_alive == Some(Duration::ZERO);
+        let stream = match client.generate(req).await {
+            Ok(s) => s.into_inner(),
+            Err(s) => {
+                // Refused before streaming (e.g. the prompt doesn't fit):
+                // release the worker as the stream's end would have,
+                // unloading it if the request asked for keep_alive 0.
+                drop(lease);
+                if unload_after {
+                    self.workers.unload(&r.name).await;
+                }
+                return Err(ApiError::from_worker(&s));
+            }
+        };
         let workers = self.workers.clone();
         let name = r.name.clone();
         let guarded = LeasedStream {
