@@ -845,6 +845,14 @@ impl Store {
             let e = e?;
             let name = e.file_name().to_string_lossy().into_owned();
             if name.ends_with(".partial") {
+                // A download's partial is kept so the pull can resume. An
+                // add's is never resumed: callers serialise adds with this
+                // collection, so one still here is from an add that was
+                // interrupted, and nothing will ever use it.
+                if name.starts_with("add-") {
+                    freed += e.metadata()?.len();
+                    std::fs::remove_file(e.path())?;
+                }
                 continue;
             }
             if !used.contains(&name) {

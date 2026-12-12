@@ -320,3 +320,19 @@ async fn an_unreadable_manifest_is_listed_around_but_never_collected_around() {
     // its blobs can't be known, so nothing is collected
     assert!(store.gc().is_err());
 }
+
+#[tokio::test]
+async fn collection_drops_an_interrupted_adds_copy_but_keeps_downloads() {
+    let d = dir("orphans");
+    let store = Store::open(d.0.join("store")).unwrap();
+    let blobs = d.0.join("store/blobs/sha256");
+    std::fs::create_dir_all(&blobs).unwrap();
+    // left by an add that was killed mid-copy, and by a pull that can resume
+    let orphan = blobs.join("add-12345-0.partial");
+    let download = blobs.join(format!("{}.partial", "ab".repeat(32)));
+    std::fs::write(&orphan, "half a model").unwrap();
+    std::fs::write(&download, "half a download").unwrap();
+    store.gc().unwrap();
+    assert!(!orphan.exists());
+    assert!(download.exists());
+}

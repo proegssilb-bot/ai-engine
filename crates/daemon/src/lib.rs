@@ -52,6 +52,9 @@ impl ApiError {
     pub fn bad_request(m: impl Into<String>) -> Self {
         ApiError(400, m.into(), None)
     }
+    pub fn conflict(m: impl Into<String>) -> Self {
+        ApiError(409, m.into(), None)
+    }
     pub fn internal(m: impl Into<String>) -> Self {
         ApiError(500, m.into(), None)
     }

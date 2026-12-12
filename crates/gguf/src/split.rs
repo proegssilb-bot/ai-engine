@@ -42,17 +42,18 @@ pub fn part_paths(first: &Path, count: u32) -> Option<Vec<PathBuf>> {
 pub const MAX_SPLITS: u64 = 1024;
 
 /// `(count, index)` from a header's split keys: `(1, 0)` for a file that
-/// isn't split. A part number without a count, or one out of range, is an
-/// error, so a later part can't pass for a whole model.
+/// isn't split. `gguf-split --merge` writes its output with `split.count`
+/// 0 (and the first part's `split.no`, 0), so that it isn't merged again:
+/// that is a whole model too. A part number without a count, or one out of
+/// range, is an error, so a later part can't pass for a whole model.
 fn split_keys(g: &Gguf, path: &Path) -> Result<(u64, u64), Error> {
     let count = g.get(SPLIT_COUNT).map(|v| v.as_u64());
     let no = g.get(SPLIT_NO).map(|v| v.as_u64());
     let bad = |what: String| Error::Malformed(format!("{}: {what}", path.display()));
     match (count, no) {
         (None, None) => Ok((1, 0)),
-        // a count of 1 without a part number is a whole model; 0 is
-        // nothing a real file says
-        (Some(Some(1)), None) => Ok((1, 0)),
+        // a count of 1 without a part number, or a merged file's 0
+        (Some(Some(0 | 1)), None) | (Some(Some(0)), Some(Some(0))) => Ok((1, 0)),
         (Some(Some(c)), Some(Some(n))) if c >= 1 && n < c => Ok((c, n)),
         (count, no) => Err(bad(format!(
             "unusable split keys ({SPLIT_COUNT} {count:?}, {SPLIT_NO} {no:?})"
@@ -171,9 +172,21 @@ mod tests {
             keys(Writer::new().kv(SPLIT_COUNT, crate::Value::U16(1))).unwrap(),
             (1, 0)
         );
-        // a count of 0 is no split, and not a whole model either
-        assert!(keys(Writer::new().kv(SPLIT_COUNT, crate::Value::U16(0))).is_err());
+        // what gguf-split --merge writes: count 0, the first part's number
+        let merged = Writer::new()
+            .kv(SPLIT_COUNT, crate::Value::U16(0))
+            .kv(SPLIT_NO, crate::Value::U16(0));
+        assert_eq!(keys(merged).unwrap(), (1, 0));
+        assert_eq!(
+            keys(Writer::new().kv(SPLIT_COUNT, crate::Value::U16(0))).unwrap(),
+            (1, 0)
+        );
+        // but a part number with no count, or past a count of 0, is not whole
         assert!(keys(Writer::new().kv(SPLIT_NO, crate::Value::U16(0))).is_err());
+        let late = Writer::new()
+            .kv(SPLIT_COUNT, crate::Value::U16(0))
+            .kv(SPLIT_NO, crate::Value::U16(1));
+        assert!(keys(late).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

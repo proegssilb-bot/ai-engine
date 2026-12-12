@@ -567,8 +567,13 @@ pub async fn add(st: State, Body(r): Body<AddReq>) -> Result<Response, ApiError>
 pub async fn delete(st: State, Body(r): Body<ModelReq>) -> Result<Response, ApiError> {
     // Not while a pull or add is between placing blobs and committing its
     // manifest: removal's garbage collection would take those blobs. Taken
-    // first, so the unload below is the last thing before the removal.
-    let _one = st.0.pulling.lock().await;
+    // first, so the unload below is the last thing before the removal. A
+    // pull can take many minutes, so say so rather than wait behind it.
+    let Ok(_one) = st.0.pulling.try_lock() else {
+        return Err(ApiError::conflict(
+            "a pull or add is in progress; try again when it has finished",
+        ));
+    };
     let res = st.0.resolve(&r.model)?;
     let target = ModelRef::parse(&res.name).map_err(|e| ApiError::bad_request(e.to_string()))?;
     if matches!(target, ModelRef::Local(_)) {
