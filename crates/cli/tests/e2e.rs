@@ -185,6 +185,7 @@ async fn serve_load_chat_place() {
         .await
         .unwrap();
     assert_eq!(p["loaded"]["misplaced"], 0, "{p}");
+    assert_eq!(p["loaded"]["plan_measured"], true, "{p}");
     assert!(p["intent"].is_null());
 
     // save an intent (layers pinned in RAM, half the FFN on disk), reload, verify
@@ -217,6 +218,7 @@ async fn serve_load_chat_place() {
         .await
         .unwrap();
     assert_eq!(p["loaded"]["misplaced"], 0, "{p}");
+    assert_eq!(p["loaded"]["plan_measured"], false, "{p}");
     let ffn = &p["loaded"]["planned"]["dense ffn"];
     assert!(
         ffn["ram"].as_u64().unwrap() > 0 && ffn["disk"].as_u64().unwrap() > 0,
