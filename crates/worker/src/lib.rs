@@ -206,9 +206,11 @@ fn load_warnings() -> Vec<String> {
 }
 
 /// GPUs with much less free memory than they have, before this worker
-/// allocates anything: another process holds it, and an automatic placement
-/// will quietly put more on the host or disk (issue #12). A GiB is allowed
-/// for the CUDA context and other small change.
+/// allocates anything: other processes, the display or the driver hold it,
+/// and an automatic placement will quietly put more on the host or disk
+/// (issue #12). A GiB is allowed for the CUDA context and other small change.
+/// Integrated GPUs are left out: their memory is the host's RAM, which is
+/// always partly in use, so the warning would be noise.
 fn busy_gpu_warnings(devices: &[aie_llama::Device]) -> Vec<String> {
     const SLACK: u64 = 1 << 30;
     let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
@@ -217,7 +219,7 @@ fn busy_gpu_warnings(devices: &[aie_llama::Device]) -> Vec<String> {
         .filter(|d| d.is_gpu && d.total > 0 && d.free.saturating_add(SLACK) < d.total)
         .map(|d| {
             format!(
-                "{}: {:.1} of {:.1} GiB free at load; something else holds {:.1} GiB",
+                "{}: {:.1} of {:.1} GiB free at load ({:.1} GiB already in use or reserved)",
                 d.name,
                 gib(d.free),
                 gib(d.total),
@@ -654,7 +656,7 @@ mod tests {
         ]);
         assert_eq!(
             w,
-            ["CUDA0: 5.7 of 31.7 GiB free at load; something else holds 26.0 GiB"]
+            ["CUDA0: 5.7 of 31.7 GiB free at load (26.0 GiB already in use or reserved)"]
         );
     }
 }

@@ -91,11 +91,14 @@ async fn serve_load_chat_place() {
 
     // The worker log keeps llama.cpp's load lines after a successful load
     // (issue #12): buffer sizes per device, KV cache, compute buffers.
-    let logs: String = std::fs::read_dir(home.join("logs"))
+    // Only this model's log: logs/<model name with / and : replaced>.log.
+    let log_path = std::fs::read_dir(home.join("logs"))
         .unwrap()
         .flatten()
-        .map(|e| std::fs::read_to_string(e.path()).unwrap_or_default())
-        .collect();
+        .map(|e| e.path())
+        .find(|p| p.to_string_lossy().contains("Qwen3-0.6B-GGUF"))
+        .expect("no worker log for the model");
+    let logs = std::fs::read_to_string(&log_path).unwrap();
     for needle in ["model buffer size", "KV buffer size", "compute buffer size"] {
         assert!(
             logs.contains(needle),

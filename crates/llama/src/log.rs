@@ -13,11 +13,39 @@ use std::sync::{Mutex, PoisonError};
 const KEEP: usize = 4096;
 
 static LINES: Mutex<VecDeque<String>> = Mutex::new(VecDeque::new());
-/// Echo lines at this level or above to stderr; 0 echoes nothing.
-static ECHO_MIN: AtomicU32 = AtomicU32::new(0);
-/// The level of the last line that wasn't a continuation, so continuations
-/// (`GGML_LOG_LEVEL_CONT`) are echoed or not along with it.
-static LAST_LEVEL: AtomicU32 = AtomicU32::new(sys::ggml_log_level_GGML_LOG_LEVEL_INFO);
+/// Echo lines at this ggml level or above to stderr; [`ECHO_OFF`] echoes
+/// nothing. (A separate value rather than 0, which is GGML_LOG_LEVEL_NONE.)
+static ECHO_MIN: AtomicU32 = AtomicU32::new(ECHO_OFF);
+const ECHO_OFF: u32 = u32::MAX;
+
+thread_local! {
+    /// The level of this thread's last line that wasn't a continuation.
+    /// A continuation (`GGML_LOG_LEVEL_CONT`) comes from the thread that
+    /// logged the line it continues, so tracking it per thread keeps lines
+    /// that other threads log in between from changing its level.
+    static LAST_LEVEL: LevelTracker = const { LevelTracker::new() };
+}
+
+/// Resolves continuation lines to the level of the line they continue.
+struct LevelTracker(std::cell::Cell<u32>);
+
+impl LevelTracker {
+    const fn new() -> Self {
+        LevelTracker(std::cell::Cell::new(
+            sys::ggml_log_level_GGML_LOG_LEVEL_INFO,
+        ))
+    }
+
+    /// The effective level of a line logged at `level`.
+    fn resolve(&self, level: u32) -> u32 {
+        if level == sys::ggml_log_level_GGML_LOG_LEVEL_CONT {
+            self.0.get()
+        } else {
+            self.0.set(level);
+            level
+        }
+    }
+}
 
 /// How important a log line is, as ggml rates it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -68,25 +96,14 @@ unsafe extern "C-unwind" fn callback(
     }
 }
 
-/// Whether a line at ggml `level` is echoed, given the level of the line
-/// before it (for continuations) and the echo threshold (0 = off).
-fn echoes(level: u32, last: u32, min: u32) -> bool {
-    let level = if level == sys::ggml_log_level_GGML_LOG_LEVEL_CONT {
-        last
-    } else {
-        level
-    };
-    min != 0 && level >= min
+/// Whether a line at (effective) ggml `level` is echoed with threshold `min`.
+fn echoes(level: u32, min: u32) -> bool {
+    min != ECHO_OFF && level >= min
 }
 
 fn record(level: u32, s: &str) {
-    let last = if level == sys::ggml_log_level_GGML_LOG_LEVEL_CONT {
-        LAST_LEVEL.load(Ordering::Relaxed)
-    } else {
-        LAST_LEVEL.store(level, Ordering::Relaxed);
-        level
-    };
-    if echoes(level, last, ECHO_MIN.load(Ordering::Relaxed)) {
+    let level = LAST_LEVEL.with(|t| t.resolve(level));
+    if echoes(level, ECHO_MIN.load(Ordering::Relaxed)) {
         // Not eprint!: it panics if stderr is closed, and a panic can't cross
         // back into C (it would abort the process).
         let _ = std::io::Write::write_all(&mut std::io::stderr(), s.as_bytes());
@@ -105,7 +122,8 @@ fn record(level: u32, s: &str) {
 
 /// Echo llama.cpp's log to stderr as it arrives, every level.
 pub fn set_echo(on: bool) {
-    ECHO_MIN.store(if on { Level::Debug.ggml() } else { 0 }, Ordering::Relaxed);
+    let min = if on { Level::Debug.ggml() } else { ECHO_OFF };
+    ECHO_MIN.store(min, Ordering::Relaxed);
 }
 
 /// Echo llama.cpp's log lines at `min` or above to stderr as they arrive.
@@ -155,16 +173,30 @@ mod tests {
     #[test]
     fn echo_threshold_filters_by_level() {
         let info = Level::Info.ggml();
-        assert!(!echoes(Level::Debug.ggml(), info, info));
-        assert!(echoes(Level::Info.ggml(), info, info));
-        assert!(echoes(Level::Error.ggml(), info, info));
-        assert!(!echoes(Level::Error.ggml(), info, 0), "0 echoes nothing");
+        assert!(!echoes(Level::Debug.ggml(), info));
+        assert!(echoes(Level::Info.ggml(), info));
+        assert!(echoes(Level::Error.ggml(), info));
+        assert!(!echoes(Level::Error.ggml(), ECHO_OFF));
+        // Debug is a real threshold, not "off".
+        assert!(echoes(Level::Debug.ggml(), Level::Debug.ggml()));
     }
 
     #[test]
-    fn continuations_follow_the_line_they_continue() {
-        let info = Level::Info.ggml();
-        assert!(echoes(CONT, Level::Warn.ggml(), info));
-        assert!(!echoes(CONT, Level::Debug.ggml(), info));
+    fn continuations_take_the_level_of_the_line_they_continue() {
+        let t = LevelTracker::new();
+        assert_eq!(t.resolve(Level::Warn.ggml()), Level::Warn.ggml());
+        assert_eq!(t.resolve(CONT), Level::Warn.ggml());
+        assert_eq!(t.resolve(CONT), Level::Warn.ggml());
+        assert_eq!(t.resolve(Level::Debug.ggml()), Level::Debug.ggml());
+        assert_eq!(t.resolve(CONT), Level::Debug.ggml());
+    }
+
+    #[test]
+    fn other_threads_dont_change_a_continuations_level() {
+        LAST_LEVEL.with(|t| t.resolve(Level::Debug.ggml()));
+        std::thread::spawn(|| LAST_LEVEL.with(|t| t.resolve(Level::Error.ggml())))
+            .join()
+            .unwrap();
+        assert_eq!(LAST_LEVEL.with(|t| t.resolve(CONT)), Level::Debug.ggml());
     }
 }
