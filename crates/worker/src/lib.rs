@@ -178,7 +178,10 @@ struct Loaded {
 #[derive(Default)]
 struct Stats {
     requests: u64,
+    /// Every prompt token, including those reused from the cache.
     prompt_tokens: u64,
+    /// Of those, reused from the cache (no prefill time spent on them).
+    cached_tokens: u64,
     completion_tokens: u64,
     prefill_ns: u64,
     decode_ns: u64,
@@ -423,6 +426,7 @@ impl Worker for Service {
             let s = self.0.stats.lock().unwrap();
             st.requests = s.requests;
             st.prompt_tokens = s.prompt_tokens;
+            st.cached_tokens = s.cached_tokens;
             st.completion_tokens = s.completion_tokens;
             st.prefill_ns = s.prefill_ns;
             st.decode_ns = s.decode_ns;
@@ -479,6 +483,12 @@ impl Worker for Service {
         let prompt = model
             .tokenize(&text, true)
             .map_err(|e| Status::invalid_argument(e.to_string()))?;
+        // Refuse an oversized prompt here, before the stream starts, so the
+        // daemon can answer with a client error instead of a stream that
+        // fails (issue #13). Context::generate keeps its own check.
+        if let Some(e) = context_overflow(prompt.len(), self.0.status.n_ctx) {
+            return Err(e);
+        }
         let max = if req.max_tokens == 0 {
             u32::MAX as usize
         } else {
@@ -535,6 +545,7 @@ impl Worker for Service {
                     let mut s = loaded2.stats.lock().unwrap();
                     s.requests += 1;
                     s.prompt_tokens += g.prompt_tokens as u64;
+                    s.cached_tokens += g.reused_tokens as u64;
                     s.completion_tokens += g.tokens.len() as u64;
                     s.prefill_ns += g.prefill.as_nanos() as u64;
                     s.decode_ns += g.decode.as_nanos() as u64;
@@ -544,6 +555,7 @@ impl Worker for Service {
                 Ok::<_, aie_llama::Error>(pb::Done {
                     reason: reason as i32,
                     prompt_tokens: g.prompt_tokens as u32,
+                    cached_tokens: g.reused_tokens as u32,
                     completion_tokens: g.tokens.len() as u32,
                     prefill_ns: g.prefill.as_nanos() as u64,
                     decode_ns: g.decode.as_nanos() as u64,
@@ -561,6 +573,16 @@ impl Worker for Service {
         });
         Ok(Response::new(ReceiverStream::new(rx)))
     }
+}
+
+/// `OutOfRange` when a prompt of `prompt_len` tokens leaves no room to
+/// generate in a context of `n_ctx`.
+fn context_overflow(prompt_len: usize, n_ctx: u32) -> Option<Status> {
+    (prompt_len >= n_ctx as usize).then(|| {
+        Status::out_of_range(format!(
+            "prompt is {prompt_len} tokens, context is {n_ctx}; shorten the conversation or load the model with a larger n_ctx"
+        ))
+    })
 }
 
 /// Load, then serve on `socket` until the process is killed.
@@ -595,4 +617,22 @@ pub async fn connect(
         }))
         .await?;
     Ok(pb::worker_client::WorkerClient::new(channel))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_prompt_must_leave_room_to_generate() {
+        assert!(context_overflow(7, 8).is_none());
+        for len in [8, 9, 130_368] {
+            let s = context_overflow(len, 8).expect("overflow");
+            assert_eq!(s.code(), tonic::Code::OutOfRange);
+            assert!(
+                s.message()
+                    .starts_with(&format!("prompt is {len} tokens, context is 8"))
+            );
+        }
+    }
 }

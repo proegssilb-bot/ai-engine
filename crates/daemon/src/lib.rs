@@ -22,7 +22,7 @@ use futures_util::{Stream, StreamExt};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
-use workers::{Lease, LoadSpec, Manager};
+use workers::{Lease, LoadSpec, Manager, Worker};
 
 /// Shared daemon state.
 pub struct Daemon {
@@ -36,19 +36,40 @@ pub struct Daemon {
     pub pulling: tokio::sync::Mutex<()>,
 }
 
-/// An API error: HTTP status and message.
+/// An API error: HTTP status, message, and a machine-readable code for the
+/// errors clients act on (OpenAI's `error.code`).
 #[derive(Debug)]
-pub struct ApiError(pub u16, pub String);
+pub struct ApiError(pub u16, pub String, pub Option<&'static str>);
+
+/// The code OpenAI (and llama-server, vLLM) give a prompt that doesn't fit
+/// the context. Agent clients key on it to compact the conversation and retry.
+pub const CONTEXT_LENGTH_EXCEEDED: &str = "context_length_exceeded";
 
 impl ApiError {
     pub fn not_found(m: impl Into<String>) -> Self {
-        ApiError(404, m.into())
+        ApiError(404, m.into(), None)
     }
     pub fn bad_request(m: impl Into<String>) -> Self {
-        ApiError(400, m.into())
+        ApiError(400, m.into(), None)
     }
     pub fn internal(m: impl Into<String>) -> Self {
-        ApiError(500, m.into())
+        ApiError(500, m.into(), None)
+    }
+    pub fn context_length_exceeded(m: impl Into<String>) -> Self {
+        ApiError(400, m.into(), Some(CONTEXT_LENGTH_EXCEEDED))
+    }
+
+    /// A worker's gRPC error. The worker answers `OutOfRange` for a prompt
+    /// longer than the context and `InvalidArgument` for a request it can't
+    /// render or tokenize; both are the client's to fix. Anything else is
+    /// the server's.
+    pub fn from_worker(s: &tonic::Status) -> Self {
+        let m = s.message().to_string();
+        match s.code() {
+            tonic::Code::OutOfRange => ApiError::context_length_exceeded(m),
+            tonic::Code::InvalidArgument => ApiError::bad_request(m),
+            _ => ApiError::internal(m),
+        }
     }
 }
 
@@ -69,6 +90,9 @@ pub struct GenOptions {
     pub n_ctx: Option<u32>,
     /// `None` = stay loaded; `Some(0)` = unload right after.
     pub keep_alive: Option<Duration>,
+    /// The client's session: its requests go back to the copy of the model
+    /// that holds its cache (#18).
+    pub session: Option<String>,
 }
 
 impl Daemon {
@@ -256,7 +280,7 @@ impl Daemon {
         let spec = self.load_spec(&r, o.n_ctx)?;
         let lease = self
             .workers
-            .lease(&spec, o.keep_alive)
+            .lease_for(&spec, o.keep_alive, o.session.as_deref())
             .await
             .map_err(ApiError::internal)?;
         let mut client = lease.client();
@@ -266,22 +290,31 @@ impl Daemon {
             max_tokens: o.max_tokens,
             stop: o.stop,
         };
-        let stream = client
-            .generate(req)
-            .await
-            .map_err(|s| ApiError::internal(s.message().to_string()))?
-            .into_inner();
         let unload_after = o.keep_alive == Some(Duration::ZERO);
+        let stream = match client.generate(req).await {
+            Ok(s) => s.into_inner(),
+            Err(s) => {
+                // Refused before streaming (e.g. the prompt doesn't fit):
+                // release the worker as the stream's end would have,
+                // unloading it if the request asked for keep_alive 0.
+                let w = lease.0.clone();
+                drop(lease);
+                if unload_after {
+                    self.workers.unload_if_idle(&w).await;
+                }
+                return Err(ApiError::from_worker(&s));
+            }
+        };
         let workers = self.workers.clone();
-        let name = r.name.clone();
+        let copy = lease.0.clone();
         let guarded = LeasedStream {
             inner: stream,
             _lease: Some(lease),
-            on_end: unload_after.then_some((workers, name)),
+            on_end: unload_after.then_some((workers, copy)),
         };
         Ok((
             r,
-            guarded.map(|item| item.map_err(|s| ApiError::internal(s.message().to_string()))),
+            guarded.map(|item| item.map_err(|s| ApiError::from_worker(&s))),
         ))
     }
 }
@@ -290,18 +323,20 @@ impl Daemon {
 struct LeasedStream {
     inner: tonic::Streaming<GenerateEvent>,
     _lease: Option<Lease>,
-    on_end: Option<(Arc<Manager>, String)>,
+    /// keep_alive 0: unload this copy once it's idle. Only this copy: the
+    /// model's others may be serving requests of their own.
+    on_end: Option<(Arc<Manager>, Arc<Worker>)>,
 }
 
 impl LeasedStream {
     /// Release the worker, and unload it if the request asked (keep_alive 0).
     fn finish(&mut self) {
         self._lease = None;
-        if let Some((m, n)) = self.on_end.take()
+        if let Some((m, w)) = self.on_end.take()
             && let Ok(rt) = tokio::runtime::Handle::try_current()
         {
             rt.spawn(async move {
-                m.unload(&n).await;
+                m.unload_if_idle(&w).await;
             });
         }
     }

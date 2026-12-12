@@ -104,6 +104,60 @@ async fn serve_load_chat_place() {
     assert_eq!(v["choices"][0]["finish_reason"], "length");
     assert_eq!(v["usage"]["completion_tokens"], 5);
 
+    // A prompt longer than the context (2048) is the client's error, with
+    // OpenAI's code, and is refused before a stream starts (issue #13).
+    let long = "hello ".repeat(3000);
+    let overflow = json!({ "model": MODEL, "messages": [{ "role": "user", "content": long }] });
+    let (code, v) = post(&c, &base, "/v1/chat/completions", overflow.clone()).await;
+    assert_eq!(code, 400, "{v}");
+    assert_eq!(v["error"]["type"], "invalid_request_error", "{v}");
+    assert_eq!(v["error"]["code"], "context_length_exceeded", "{v}");
+    let mut streaming = overflow;
+    streaming["stream"] = json!(true);
+    let (code, v) = post(&c, &base, "/v1/chat/completions", streaming).await;
+    assert_eq!(code, 400, "{v}");
+    assert_eq!(v["error"]["code"], "context_length_exceeded", "{v}");
+    let (code, v) = post(
+        &c,
+        &base,
+        "/api/generate",
+        json!({ "model": MODEL, "prompt": long, "stream": false }),
+    )
+    .await;
+    assert_eq!(code, 400, "{v}");
+    assert!(
+        v["error"].as_str().unwrap().contains("context is 2048"),
+        "{v}"
+    );
+    // keep_alive 0 still unloads the model when the request is refused.
+    let (code, _) = post(
+        &c,
+        &base,
+        "/api/generate",
+        json!({ "model": MODEL, "prompt": long, "stream": false, "keep_alive": 0 }),
+    )
+    .await;
+    assert_eq!(code, 400);
+    // Unloaded before the answer, not later by the 5-second idle reaper.
+    let ps: Value = c
+        .get(format!("{base}/api/ps"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        ps["models"],
+        json!([]),
+        "keep_alive 0 left the model loaded after a refused request"
+    );
+    // Load it again for the placement checks below.
+    let (code, v) = post(&c, &base, "/v1/chat/completions", json!({
+        "model": MODEL, "messages": [{ "role": "user", "content": "Hi /no_think" }], "max_tokens": 1
+    })).await;
+    assert_eq!(code, 200, "{v}");
+
     // placement: auto, verified
     let p: Value = c
         .get(format!("{base}/api/aie/placement?model={MODEL}"))
@@ -228,6 +282,132 @@ async fn serve_load_chat_place() {
         .await
         .unwrap();
     assert_eq!(r.status().as_u16(), 200);
+
+    // two copies (#17): requests side by side each get one
+    let mut two = other.clone();
+    two["copies"] = json!({ "count": 2 });
+    let r = c
+        .put(format!("{base}/api/aie/placement"))
+        .json(&json!({ "model": MODEL, "intent": two, "reload": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 200);
+    // the first is streaming (so copy 0 is busy) when the second arrives
+    let mut first = c
+        .post(format!("{base}/api/generate"))
+        .header("X-Session-Id", "a")
+        .json(&json!({ "model": MODEL, "prompt": "Count to fifty.", "options": { "num_predict": 40 } }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(first.status().as_u16(), 200);
+    assert!(first.chunk().await.unwrap().is_some());
+    let r = c
+        .post(format!("{base}/api/generate"))
+        .header("X-Session-Id", "b")
+        .json(&json!({ "model": MODEL, "prompt": "Hi", "stream": false, "options": { "num_predict": 3 } }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 200);
+    let rest = first.text().await.unwrap();
+    assert!(rest.contains("\"done\":true"), "{rest}");
+    // each copy served exactly one of the two
+    let stats: Value = c
+        .get(format!("{base}/api/aie/stats"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let served: Vec<(u64, u64)> = stats
+        .as_object()
+        .unwrap()
+        .values()
+        .flat_map(|m| m["copies"].as_array().cloned().unwrap_or_default())
+        .map(|s| (s["copy"].as_u64().unwrap(), s["requests"].as_u64().unwrap()))
+        .collect();
+    assert_eq!(served, vec![(0, 1), (1, 1)], "{stats}");
+    let ps: Value = c
+        .get(format!("{base}/api/ps"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let copies: Vec<u64> = ps["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|m| m["copy"].as_u64())
+        .collect();
+    assert_eq!(copies, vec![0, 1], "{ps}");
+    // sticky sessions (#18): session b is on copy 1, so the same chat twice
+    // reuses all of its prompt but the last token; on copy 0 (session a's)
+    // the cache holds another conversation
+    let chat = |key: &str| {
+        json!({ "model": MODEL, "max_tokens": 2, "temperature": 0, "prompt_cache_key": key,
+                "messages": [{ "role": "user", "content": "Name three rivers in Europe." }] })
+    };
+    let usage = |v: &Value| {
+        (
+            v["usage"]["prompt_tokens"].as_u64().unwrap(),
+            v["usage"]["prompt_tokens_details"]["cached_tokens"]
+                .as_u64()
+                .unwrap(),
+        )
+    };
+    let (code, v) = post(&c, &base, "/v1/chat/completions", chat("b")).await;
+    assert_eq!(code, 200, "{v}");
+    let (code, v) = post(&c, &base, "/v1/chat/completions", chat("b")).await;
+    assert_eq!(code, 200, "{v}");
+    let (prompt, cached) = usage(&v);
+    assert_eq!(cached, prompt - 1, "{v}");
+    let (code, v) = post(&c, &base, "/v1/chat/completions", chat("a")).await;
+    assert_eq!(code, 200, "{v}");
+    let (prompt, cached) = usage(&v);
+    assert!(cached < prompt - 1, "{v}");
+    // unloading the model stops every copy
+    let r = c
+        .put(format!("{base}/api/aie/placement"))
+        .json(&json!({ "model": MODEL, "intent": other, "reload": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 200);
+    let ps: Value = c
+        .get(format!("{base}/api/ps"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ps["models"].as_array().unwrap().len(), 0, "{ps}");
+    // GPUs for more copies than asked for are refused
+    let mut wrong = other.clone();
+    wrong["copies"] = json!({ "count": 1, "gpus": [[0], [1]] });
+    let r = c
+        .put(format!("{base}/api/aie/placement"))
+        .json(&json!({ "model": MODEL, "intent": wrong }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 400);
+    // by the bulk check and apply too
+    let (code, v) = post(
+        &c,
+        &base,
+        "/api/aie/placement/check",
+        json!({ "edits": [{ "model": MODEL, "intent": wrong }] }),
+    )
+    .await;
+    assert_eq!(code, 200, "{v}");
+    assert_eq!(v["fits"], false, "{v}");
+    assert!(v.to_string().contains("copies.gpus lists 2 copies"), "{v}");
 
     // a placement that can't work is refused before it's saved
     let bad = json!({ "n_ctx": 2048, "layers": [{ "tier": "Disk", "amount": "Rest" }], "subsystems": {}, "embeddings": null, "output": null, "expert_cache_bytes": 0, "allow_repack": false });
