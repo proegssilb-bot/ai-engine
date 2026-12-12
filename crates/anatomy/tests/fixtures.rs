@@ -149,3 +149,92 @@ fn errors() {
     assert!(!a.is_supported());
     assert_eq!(a.kv, None);
 }
+
+/// Qwen3-Next / Qwen 4 shape: a scalar `head_count_kv`, attention K/V in
+/// every 4th layer, gated delta nets (with their own fused `attn_qkv` and
+/// `ssm_*` tensors) in the rest (issue #9).
+#[test]
+fn hybrid_counts_kv_only_in_attention_layers() {
+    let dir = std::env::temp_dir().join(format!("aie-anatomy-hybrid-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let p = dir.join("hybrid.gguf");
+    let mut w = Writer::new()
+        .str("general.architecture", "qwen3next")
+        .u32("qwen3next.block_count", 8)
+        .u32("qwen3next.embedding_length", 64)
+        .u32("qwen3next.attention.head_count", 16)
+        .u32("qwen3next.attention.head_count_kv", 2)
+        .u32("qwen3next.attention.key_length", 256)
+        .u32("qwen3next.attention.value_length", 256)
+        .u32("qwen3next.ssm.conv_kernel", 4)
+        .u32("qwen3next.ssm.inner_size", 4096)
+        .u32("qwen3next.ssm.state_size", 128)
+        .u32("qwen3next.ssm.group_count", 16);
+    for l in 0..8 {
+        if l % 4 == 3 {
+            for t in ["attn_q", "attn_k", "attn_v", "attn_output", "attn_k_norm"] {
+                w = w.tensor(format!("blk.{l}.{t}.weight"), GgmlType::F32, &[4]);
+            }
+        } else {
+            for t in ["attn_qkv", "attn_gate", "ssm_conv1d", "ssm_out"] {
+                w = w.tensor(format!("blk.{l}.{t}.weight"), GgmlType::F32, &[4]);
+            }
+        }
+    }
+    w.write_header_file(&p).unwrap();
+    let a = Anatomy::from_gguf(&Gguf::open_header(&p).unwrap()).unwrap();
+    assert_eq!(
+        a.kv,
+        Some(KvShape {
+            layers: 2,
+            kv_heads: 2,
+            key_len: 256,
+            value_len: 256
+        })
+    );
+    assert_eq!(a.kv_heads_by_layer, [0, 0, 0, 2, 0, 0, 0, 2]);
+    // 2 heads x (256 + 256) x 2 bytes = 2 KiB per token per attention layer.
+    assert_eq!(a.kv_bytes(3, 1000, 2), 2048 * 1000);
+    assert_eq!(a.kv_bytes(0, 1000, 2), 0);
+    // conv: (4 - 1) x (4096 + 2 x 16 x 128) + state: 128 x 4096, in f32.
+    let state = (3 * (4096 + 2 * 16 * 128) + 128 * 4096) * 4;
+    assert_eq!(
+        a.recurrent,
+        Some(aie_anatomy::RecurrentShape {
+            layers: 6,
+            bytes_per_layer: state
+        })
+    );
+    assert_eq!(a.recurrent_bytes(0), state);
+    assert_eq!(a.recurrent_bytes(3), 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// LFM2 shape: a per-layer `head_count_kv` array, 0 for convolution layers.
+#[test]
+fn per_layer_kv_heads_array() {
+    use aie_gguf::Value;
+    let dir = std::env::temp_dir().join(format!("aie-anatomy-lfm2-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let p = dir.join("lfm2.gguf");
+    let heads = [0u32, 0, 8, 0];
+    Writer::new()
+        .str("general.architecture", "lfm2")
+        .u32("lfm2.block_count", 4)
+        .u32("lfm2.embedding_length", 1024)
+        .u32("lfm2.attention.head_count", 16)
+        .kv(
+            "lfm2.attention.head_count_kv",
+            Value::Array(4, heads.iter().map(|&h| Value::U32(h)).collect()),
+        )
+        .u32("lfm2.shortconv.l_cache", 3)
+        .write_header_file(&p)
+        .unwrap();
+    let a = Anatomy::from_gguf(&Gguf::open_header(&p).unwrap()).unwrap();
+    assert_eq!(a.kv_heads_by_layer, heads);
+    assert_eq!(a.kv.unwrap().layers, 1);
+    assert_eq!(a.kv.unwrap().key_len, 64);
+    assert_eq!(a.recurrent_bytes(0), 1024 * 2 * 4);
+    assert_eq!(a.recurrent.unwrap().layers, 3);
+    let _ = std::fs::remove_dir_all(&dir);
+}

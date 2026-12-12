@@ -154,13 +154,13 @@ pub fn check(a: &Anatomy, plan: &Plan, machine: &Machine, o: &Overheads) -> Repo
         add(t, p.bytes, |n| &mut n.weights);
     }
 
-    // KV cache lives with each layer's home; a RAM-homed layer keeps it in RAM.
-    if let Some(kv) = a.kv {
-        let per_layer =
-            kv.bytes_per_token(o.kv_elem_bytes) / u64::from(kv.layers.max(1)) * plan.n_ctx;
-        for &home in &plan.layer_home {
-            add(home, per_layer, |n| &mut n.kv_cache);
-        }
+    // KV cache lives with each layer's home; a RAM-homed layer keeps it in
+    // RAM. Only layers with attention K/V have one: a hybrid model's other
+    // layers keep a small fixed-size recurrent state instead (one sequence).
+    for (l, &home) in plan.layer_home.iter().enumerate() {
+        let l = l as u32;
+        let bytes = a.kv_bytes(l, plan.n_ctx, o.kv_elem_bytes) + a.recurrent_bytes(l);
+        add(home, bytes, |n| &mut n.kv_cache);
     }
 
     // llama.cpp's expert cache (see `expert_cache_split`).

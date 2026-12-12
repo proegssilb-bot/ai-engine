@@ -119,9 +119,15 @@ pub struct Part {
 }
 
 /// What the KV cache's size depends on.
+///
+/// `layers` counts only the layers with attention K/V. Hybrid models
+/// (Qwen3-Next, Qwen 4, LFM2, Nemotron-H, Granite hybrid) have K/V in a few
+/// layers and a fixed-size recurrent state in the rest ([`RecurrentShape`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct KvShape {
+    /// Layers with a KV cache.
     pub layers: u32,
+    /// KV heads of those layers (the largest, if they differ).
     pub kv_heads: u32,
     pub key_len: u32,
     pub value_len: u32,
@@ -141,6 +147,17 @@ impl KvShape {
     pub fn bytes(&self, n_ctx: u64, elem_bytes: u64) -> u64 {
         self.bytes_per_token(elem_bytes) * n_ctx
     }
+}
+
+/// The recurrent (SSM / linear-attention / short-convolution) state of a
+/// hybrid model's other layers: a fixed size per sequence, not per token,
+/// and kept in f32 by llama.cpp.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RecurrentShape {
+    /// Layers with recurrent state instead of a KV cache.
+    pub layers: u32,
+    /// Bytes of state per layer for one sequence.
+    pub bytes_per_layer: u64,
 }
 
 /// Mixture-of-experts shape.
@@ -194,6 +211,11 @@ pub struct Anatomy {
     pub moe: Option<MoeShape>,
     /// `None` if the metadata doesn't describe attention heads.
     pub kv: Option<KvShape>,
+    /// KV heads per layer (index = layer); 0 where a layer has no KV cache.
+    /// Empty when `kv` is `None`.
+    pub kv_heads_by_layer: Vec<u32>,
+    /// Hybrid models: the state of the layers without a KV cache.
+    pub recurrent: Option<RecurrentShape>,
     /// Every tensor, in file order.
     pub parts: Vec<Part>,
 }
@@ -213,17 +235,6 @@ impl Anatomy {
             }),
             _ => None,
         };
-
-        let kv = key("attention.head_count").map(|heads| {
-            let kv_heads = key("attention.head_count_kv").unwrap_or(heads);
-            let head_dim = key("embedding_length").map(|e| e / heads.max(1));
-            KvShape {
-                layers,
-                kv_heads: kv_heads as u32,
-                key_len: key("attention.key_length").or(head_dim).unwrap_or(0) as u32,
-                value_len: key("attention.value_length").or(head_dim).unwrap_or(0) as u32,
-            }
-        });
 
         let mut parts = Vec::with_capacity(g.tensors.len());
         for t in &g.tensors {
@@ -246,6 +257,19 @@ impl Anatomy {
             });
         }
 
+        let (kv, kv_heads_by_layer) = match kv_layout(g, layers, &parts) {
+            Some((shape, by_layer)) => (Some(shape), by_layer),
+            None => (None, Vec::new()),
+        };
+        let recurrent = kv.and_then(|kv| {
+            let layers = layers - kv.layers;
+            let bytes_per_layer = recurrent_state_bytes(g)?;
+            (layers > 0).then_some(RecurrentShape {
+                layers,
+                bytes_per_layer,
+            })
+        });
+
         Ok(Anatomy {
             architecture: arch,
             layers,
@@ -253,8 +277,28 @@ impl Anatomy {
             context_train: key("context_length"),
             moe,
             kv,
+            kv_heads_by_layer,
+            recurrent,
             parts,
         })
+    }
+
+    /// Bytes of KV cache that `layer` needs for `n_ctx` tokens with a cache
+    /// element of `elem_bytes`; 0 for a layer without one.
+    pub fn kv_bytes(&self, layer: u32, n_ctx: u64, elem_bytes: u64) -> u64 {
+        let (Some(kv), Some(&heads)) = (self.kv, self.kv_heads_by_layer.get(layer as usize)) else {
+            return 0;
+        };
+        u64::from(heads) * u64::from(kv.key_len + kv.value_len) * elem_bytes * n_ctx
+    }
+
+    /// Bytes of recurrent state that `layer` needs for one sequence; 0 for a
+    /// layer with a KV cache instead.
+    pub fn recurrent_bytes(&self, layer: u32) -> u64 {
+        match (self.recurrent, self.kv_heads_by_layer.get(layer as usize)) {
+            (Some(r), Some(0)) => r.bytes_per_layer,
+            _ => 0,
+        }
     }
 
     pub fn is_supported(&self) -> bool {
@@ -305,6 +349,89 @@ impl Anatomy {
     pub fn parts_of(&self, s: Subsystem) -> impl Iterator<Item = &Part> {
         self.parts.iter().filter(move |p| p.subsystem == s)
     }
+}
+
+/// Whether a layer's tensors include attention K/V projections. Qwen3-Next's
+/// linear-attention layers have a fused `attn_qkv` too, so a fused projection
+/// counts only in a layer without recurrent (`ssm_*`, `shortconv`) tensors.
+fn layer_has_kv(names: &[&str]) -> bool {
+    let recurrent = names
+        .iter()
+        .any(|n| n.starts_with("ssm_") || n.starts_with("shortconv") || n.starts_with("time_mix"));
+    names.iter().any(|n| {
+        n.starts_with("attn_k.")
+            || n.starts_with("attn_v.")
+            || n.starts_with("attn_k_b")
+            || n.starts_with("attn_kv_a_mqa")
+            || (n.starts_with("attn_qkv") && !recurrent)
+    })
+}
+
+/// The KV cache's shape, and KV heads per layer. Per-layer `head_count_kv`
+/// arrays (LFM2 writes 0 for its convolution layers) are used as given.
+/// Otherwise every layer has the scalar count, except, when the tensor
+/// table shows K/V projections in only some layers, the others.
+fn kv_layout(g: &Gguf, layers: u32, parts: &[Part]) -> Option<(KvShape, Vec<u32>)> {
+    let key = |s: &str| g.arch_u64(s);
+    let arch = g.architecture()?;
+    let heads = key("attention.head_count")?;
+    let head_dim = key("embedding_length").map(|e| e / heads.max(1));
+    let kv_key = g.get(&format!("{arch}.attention.head_count_kv"));
+    let mut by_layer: Vec<u32> = match kv_key.and_then(|v| v.as_array()) {
+        Some(a) => (0..layers as usize)
+            .map(|l| a.get(l).and_then(|v| v.as_u64()).unwrap_or(0) as u32)
+            .collect(),
+        None => {
+            let n = kv_key.and_then(|v| v.as_u64()).unwrap_or(heads) as u32;
+            vec![n; layers as usize]
+        }
+    };
+    if kv_key.and_then(|v| v.as_array()).is_none() {
+        let mut names: Vec<Vec<&str>> = vec![Vec::new(); layers as usize];
+        for p in parts {
+            if let Some(l) = p.layer {
+                let base = p.name.splitn(3, '.').nth(2).unwrap_or("");
+                names[l as usize].push(base);
+            }
+        }
+        let with_kv: Vec<bool> = names.iter().map(|n| layer_has_kv(n)).collect();
+        // A header without a tensor table (or an unknown naming) says
+        // nothing: keep every layer rather than estimate no cache at all.
+        if with_kv.iter().any(|&b| b) {
+            for (h, kv) in by_layer.iter_mut().zip(with_kv) {
+                if !kv {
+                    *h = 0;
+                }
+            }
+        }
+    }
+    Some((
+        KvShape {
+            layers: by_layer.iter().filter(|&&h| h > 0).count() as u32,
+            kv_heads: by_layer.iter().copied().max().unwrap_or(0),
+            key_len: key("attention.key_length").or(head_dim).unwrap_or(0) as u32,
+            value_len: key("attention.value_length").or(head_dim).unwrap_or(0) as u32,
+        },
+        by_layer,
+    ))
+}
+
+/// Bytes of recurrent state per layer for one sequence, in f32, as
+/// llama.cpp's `n_embd_r() + n_embd_s()` computes it for Mamba-style SSMs
+/// (and the gated delta nets of Qwen3-Next and Qwen 4, which use the same
+/// keys) and for LFM2's short convolutions. `None` if the model has neither.
+fn recurrent_state_bytes(g: &Gguf) -> Option<u64> {
+    let key = |s: &str| g.arch_u64(s);
+    if let Some(l_cache) = key("shortconv.l_cache") {
+        return Some(key("embedding_length")? * l_cache.saturating_sub(1) * 4);
+    }
+    let inner = key("ssm.inner_size")?;
+    let state = key("ssm.state_size").unwrap_or(0);
+    let conv = key("ssm.conv_kernel").unwrap_or(0).saturating_sub(1);
+    let groups = key("ssm.group_count").unwrap_or(0);
+    let r = conv * (inner + 2 * groups * state);
+    let s = state * inner;
+    Some((r + s) * 4)
 }
 
 #[cfg(test)]
