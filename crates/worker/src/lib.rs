@@ -180,6 +180,8 @@ struct Loaded {
     /// tools is rendered with (as llama.cpp's server does). Other named
     /// variants (`rag`, say) aren't chosen by anything in a request.
     tool_template: Option<Arc<chat::Template>>,
+    /// The BOS token's id, if the file names one.
+    bos: Option<aie_llama::Token>,
 }
 
 /// A chat template from a GGUF's metadata, with its BOS and EOS texts: the
@@ -208,6 +210,26 @@ fn chat_template(g: &aie_gguf::Gguf, variant: Option<&str>) -> Result<Arc<chat::
         &text("tokenizer.ggml.eos_token_id"),
     )
     .map(Arc::new)
+}
+
+/// Render a chat template off the async runtime: a costly template can take
+/// seconds (up to its fuel cap), which would stall other RPCs on the thread.
+async fn render(t: Arc<chat::Template>, req: serde_json::Value) -> Result<chat::Rendered, Status> {
+    tokio::task::spawn_blocking(move || t.render(&req))
+        .await
+        .map_err(|e| Status::internal(format!("rendering the chat template: {e}")))?
+        .map_err(Status::invalid_argument)
+}
+
+/// Drop a doubled BOS at the start of a tokenized prompt.
+fn dedupe_bos(prompt: &mut Vec<aie_llama::Token>, bos: Option<aie_llama::Token>) {
+    if let Some(b) = bos
+        && prompt.len() >= 2
+        && prompt[0] == b
+        && prompt[1] == b
+    {
+        prompt.remove(0);
+    }
 }
 
 /// Streams a chat's parsed output as events.
@@ -447,6 +469,9 @@ fn load(cfg: &Config) -> Result<Loaded, String> {
         host_alloc,
         template: chat_template(&gguf, None),
         tool_template: chat_template(&gguf, Some("tool_use")).ok(),
+        bos: gguf
+            .get_u64("tokenizer.ggml.bos_token_id")
+            .and_then(|id| aie_llama::Token::try_from(id).ok()),
     })
 }
 
@@ -528,9 +553,7 @@ impl Worker for Service {
                     .map(|m| serde_json::json!({ "role": m.role, "content": m.content }))
                     .collect();
                 let t = self.0.template.clone().map_err(Status::invalid_argument)?;
-                let r = t
-                    .render(&serde_json::json!({ "messages": messages }))
-                    .map_err(Status::invalid_argument)?;
+                let r = render(t, serde_json::json!({ "messages": messages })).await?;
                 chat = Some(ChatStream {
                     parser: chat::Parser::new(&r),
                 });
@@ -545,7 +568,7 @@ impl Worker for Service {
                     Some(t) if offers_tools => t.clone(),
                     _ => self.0.template.clone().map_err(Status::invalid_argument)?,
                 };
-                let r = t.render(&v).map_err(Status::invalid_argument)?;
+                let r = render(t, v).await?;
                 chat = Some(ChatStream {
                     parser: chat::Parser::new(&r),
                 });
@@ -553,9 +576,14 @@ impl Worker for Service {
             }
             None => return Err(Status::invalid_argument("no prompt or chat given")),
         };
-        let prompt = model
+        let mut prompt = model
             .tokenize(&text, true)
             .map_err(|e| Status::invalid_argument(e.to_string()))?;
+        // A template that writes `{{ bos_token }}` (Llama 3, Gemma, Mistral)
+        // plus the tokenizer adding the model's BOS gives two: keep one.
+        if chat.is_some() {
+            dedupe_bos(&mut prompt, self.0.bos);
+        }
         // Refuse an oversized prompt here, before the stream starts, so the
         // daemon can answer with a client error instead of a stream that
         // fails (issue #13). Context::generate keeps its own check.
@@ -723,6 +751,19 @@ pub async fn connect(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_doubled_bos_is_dropped() {
+        let mut p = vec![1, 1, 5];
+        super::dedupe_bos(&mut p, Some(1));
+        assert_eq!(p, [1, 5]);
+        let mut p = vec![1, 5];
+        super::dedupe_bos(&mut p, Some(1));
+        assert_eq!(p, [1, 5]);
+        let mut p = vec![1, 1];
+        super::dedupe_bos(&mut p, None);
+        assert_eq!(p, [1, 1]);
+    }
+
     use super::*;
 
     #[test]

@@ -92,9 +92,11 @@ pub fn from_openai(body: &Map<String, Value>) -> Result<Value, ApiError> {
             if m["role"] == "developer" {
                 m["role"] = json!("system");
             }
-            // text parts only: anything else is refused, not dropped
-            if let Some(c) = m.get("content").filter(|c| c.is_array()) {
-                m["content"] = json!(super::content_text(c)?);
+            // a string, text parts, or null (an assistant's tool calls):
+            // anything else is refused, not dropped or passed on
+            match m.get("content") {
+                None | Some(Value::Null | Value::String(_)) => {}
+                Some(c) => m["content"] = json!(super::content_text(c)?),
             }
             Ok(m)
         })

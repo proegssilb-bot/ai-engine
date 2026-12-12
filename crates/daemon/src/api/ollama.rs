@@ -102,12 +102,12 @@ fn ndjson(stream: impl futures_util::Stream<Item = Value> + Send + 'static) -> R
     ([("content-type", "application/x-ndjson")], body).into_response()
 }
 
-/// Shared by /api/chat and /api/generate: `wrap` builds each line from a
-/// piece of text (or the final line with stats).
 /// Builds one response line from the message parts (`content`, and maybe
 /// `thinking` and `tool_calls`) and, on the last line, the final stats.
 type Wrap = fn(&str, &Value, Option<&Value>) -> Value;
 
+/// Shared by /api/chat and /api/generate: `wrap` builds each line from a
+/// piece of text (or the final line with stats).
 async fn run(
     st: State,
     model: String,

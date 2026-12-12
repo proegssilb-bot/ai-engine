@@ -76,11 +76,14 @@ pub struct Rendered {
     pub tool_specs: Vec<Json>,
 }
 
-/// `json.dumps` with Python's default separators (`", "`, `": "`), as
-/// `transformers`' `tojson` writes it. Not HTML-escaped, unlike minijinja's.
-fn python_json(v: &Json, indent: Option<usize>) -> String {
+/// `json.dumps` as `transformers`' `tojson` writes it: Python's default
+/// separators (`", "` and `": "`, or `","` between items when indented)
+/// unless `separators` gives others. Not HTML-escaped, unlike minijinja's.
+fn python_json(v: &Json, indent: Option<usize>, separators: Option<(&str, &str)>) -> String {
     struct PyFormatter {
         indent: Option<Vec<u8>>,
+        item: Vec<u8>,
+        key: Vec<u8>,
         depth: usize,
         has_value: bool,
     }
@@ -114,7 +117,7 @@ fn python_json(v: &Json, indent: Option<usize>) -> String {
             first: bool,
         ) -> std::io::Result<()> {
             if !first {
-                w.write_all(if self.indent.is_some() { b"," } else { b", " })?;
+                w.write_all(&self.item)?;
             }
             self.newline(w)
         }
@@ -143,7 +146,7 @@ fn python_json(v: &Json, indent: Option<usize>) -> String {
             first: bool,
         ) -> std::io::Result<()> {
             if !first {
-                w.write_all(if self.indent.is_some() { b"," } else { b", " })?;
+                w.write_all(&self.item)?;
             }
             self.newline(w)
         }
@@ -151,7 +154,7 @@ fn python_json(v: &Json, indent: Option<usize>) -> String {
             &mut self,
             w: &mut W,
         ) -> std::io::Result<()> {
-            w.write_all(b": ")
+            w.write_all(&self.key)
         }
         fn end_object_value<W: ?Sized + std::io::Write>(
             &mut self,
@@ -162,8 +165,12 @@ fn python_json(v: &Json, indent: Option<usize>) -> String {
         }
     }
     let mut out = Vec::new();
+    let default_item = if indent.is_some() { "," } else { ", " };
+    let (item, key) = separators.unwrap_or((default_item, ": "));
     let f = PyFormatter {
         indent: indent.map(|n| vec![b' '; n]),
+        item: item.as_bytes().to_vec(),
+        key: key.as_bytes().to_vec(),
         depth: 0,
         has_value: false,
     };
@@ -177,11 +184,40 @@ fn tojson(v: Value, kwargs: Kwargs) -> Result<Value, Error> {
     // accepted for Python compatibility; output is never ASCII-escaped or sorted
     let _: Option<bool> = kwargs.get("ensure_ascii")?;
     let _: Option<bool> = kwargs.get("sort_keys")?;
-    let _: Option<Value> = kwargs.get("separators")?;
+    let separators: Option<Value> = kwargs.get("separators")?;
     kwargs.assert_all_used()?;
+    let separators: Option<(String, String)> = match separators {
+        None => None,
+        Some(s) if s.is_none() => None,
+        Some(s) => {
+            let parts: Vec<String> = s
+                .try_iter()?
+                .map(|p| p.as_str().map(str::to_string))
+                .collect::<Option<_>>()
+                .ok_or_else(|| {
+                    Error::new(
+                        ErrorKind::InvalidOperation,
+                        "tojson: separators must be strings",
+                    )
+                })?;
+            match <[String; 2]>::try_from(parts) {
+                Ok([item, key]) => Some((item, key)),
+                Err(_) => {
+                    return Err(Error::new(
+                        ErrorKind::InvalidOperation,
+                        "tojson: separators must be a pair",
+                    ));
+                }
+            }
+        }
+    };
     let j = serde_json::to_value(&v)
         .map_err(|e| Error::new(ErrorKind::InvalidOperation, format!("tojson: {e}")))?;
-    Ok(Value::from_safe_string(python_json(&j, indent)))
+    Ok(Value::from_safe_string(python_json(
+        &j,
+        indent,
+        separators.as_ref().map(|(a, b)| (a.as_str(), b.as_str())),
+    )))
 }
 
 fn raise_exception(msg: String) -> Result<Value, Error> {
@@ -350,7 +386,11 @@ impl Template {
         // what the template sees is what the parser expects: tools hidden
         // here are hidden from it too, even if the kwargs named some
         ctx.remove("tools");
-        if !tools.is_empty() {
+        if tools.is_empty() {
+            // None, as transformers passes it: templates test `tools is not
+            // none`, which an undefined value passes
+            ctx.insert("tools".into(), Json::Null);
+        } else {
             ctx.insert("tools".into(), json!(tools));
             for k in ["tool_choice", "parallel_tool_calls"] {
                 if let Some(v) = req.get(k).filter(|v| !v.is_null()) {
@@ -358,6 +398,7 @@ impl Template {
                 }
             }
         }
+        ctx.entry("documents").or_insert(Json::Null);
         ctx.insert("add_generation_prompt".into(), json!(true));
         ctx.insert("bos_token".into(), json!(self.bos));
         ctx.insert("eos_token".into(), json!(self.eos));
@@ -427,6 +468,10 @@ pub struct Parser {
     /// Drop leading whitespace from the next text: set right after `<think>`,
     /// `</think>` and `</tool_call>`, whose separators aren't output.
     trim: bool,
+    /// Whether anything but whitespace has been output (or a block has
+    /// ended): `<think>` opens reasoning only at the very start, so an
+    /// answer that mentions the tag isn't swallowed.
+    started: bool,
 }
 
 /// The length of the longest suffix of `s` that is a proper prefix of one
@@ -512,15 +557,18 @@ impl Parser {
             tool_specs: r.tool_specs.clone(),
             calls: Vec::new(),
             trim: r.thinking_open,
+            started: r.thinking_open,
         }
     }
 
     fn tags(&self) -> &'static [&'static str] {
-        match (self.state, self.tools) {
-            (State::Reasoning, _) => &[THINK_CLOSE],
-            (State::Call, _) => &[CALL_CLOSE],
-            (State::Content, true) => &[THINK_OPEN, CALL_OPEN],
-            (State::Content, false) => &[THINK_OPEN],
+        match (self.state, self.tools, self.started) {
+            (State::Reasoning, _, _) => &[THINK_CLOSE],
+            (State::Call, _, _) => &[CALL_CLOSE],
+            (State::Content, true, false) => &[THINK_OPEN, CALL_OPEN],
+            (State::Content, true, true) => &[CALL_OPEN],
+            (State::Content, false, false) => &[THINK_OPEN],
+            (State::Content, false, true) => &[],
         }
     }
 
@@ -530,6 +578,9 @@ impl Parser {
             return;
         }
         self.trim = false;
+        if !text.trim().is_empty() {
+            self.started = true;
+        }
         match self.state {
             State::Reasoning => out.push(Out::Reasoning(text.into())),
             State::Content => out.push(Out::Content(text.into())),
@@ -547,19 +598,28 @@ impl Parser {
                 .iter()
                 .filter_map(|t| self.held.find(t).map(|i| (i, *t)))
                 .min_by_key(|(i, _)| *i);
+            // `<think>` after some answer text is part of the answer
+            if let Some((i, THINK_OPEN)) = found
+                && !self.held[..i].trim().is_empty()
+            {
+                self.started = true;
+                continue;
+            }
             match (self.state, found) {
                 (State::Call, Some((i, tag))) => {
                     let body = self.held[..i].to_string();
                     self.held.drain(..i + tag.len());
-                    self.end_call(&body, &mut out);
+                    self.end_call(&body, true, &mut out);
                     self.state = State::Content;
                     self.trim = true;
+                    self.started = true;
                 }
                 (State::Call, None) => return out,
                 (_, Some((i, tag))) => {
                     let before = self.held[..i].to_string();
                     self.push_out(&mut out, &before);
                     self.held.drain(..i + tag.len());
+                    self.started = true;
                     self.state = match tag {
                         THINK_OPEN => State::Reasoning,
                         CALL_OPEN => State::Call,
@@ -578,7 +638,9 @@ impl Parser {
         }
     }
 
-    fn end_call(&mut self, body: &str, out: &mut Vec<Out>) {
+    /// A `<tool_call>` block's end; `closed` says whether `</tool_call>` was
+    /// written, so an unparseable block is shown exactly as it was.
+    fn end_call(&mut self, body: &str, closed: bool, out: &mut Vec<Out>) {
         match parse_call(body, &self.tool_specs) {
             // the API layer gives it a unique id
             Some((name, arguments)) => self.calls.push(ToolCall {
@@ -589,7 +651,8 @@ impl Parser {
             // not a call after all: show it as it was written
             None => {
                 self.state = State::Content;
-                let text = format!("{CALL_OPEN}{body}{CALL_CLOSE}");
+                let close = if closed { CALL_CLOSE } else { "" };
+                let text = format!("{CALL_OPEN}{body}{close}");
                 self.push_out(out, &text);
             }
         }
@@ -601,7 +664,7 @@ impl Parser {
         let mut out = Vec::new();
         match self.state {
             // cut off mid-call (max tokens, or no closing tag): use it if it parses
-            State::Call => self.end_call(&held, &mut out),
+            State::Call => self.end_call(&held, false, &mut out),
             _ => self.push_out(&mut out, &held),
         }
         (out, std::mem::take(&mut self.calls))
@@ -746,6 +809,56 @@ mod tests {
     }
 
     #[test]
+    fn think_tag_opens_reasoning_only_at_the_start() {
+        // after the answer has begun, the tag is just text
+        let (c, r, _) = run(
+            &rendered(false, false),
+            &["Use the <think> tag", " like this."],
+        );
+        assert_eq!(
+            (c.as_str(), r.as_str()),
+            ("Use the <think> tag like this.", "")
+        );
+        // nor after a reasoning block has closed
+        let (c, r, _) = run(&rendered(true, false), &["a</think>b <think>c"]);
+        assert_eq!((c.as_str(), r.as_str()), ("b <think>c", "a"));
+        // leading whitespace doesn't count as a start
+        let (c, r, _) = run(&rendered(false, true), &["\n<think>a</think>b"]);
+        assert_eq!((c.trim(), r.as_str()), ("b", "a"));
+    }
+
+    #[test]
+    fn a_cut_off_unparseable_call_shows_no_closing_tag() {
+        let (c, _, calls) = run(
+            &rendered(false, true),
+            &["<tool_call>\n<function=grep>\nfoo"],
+        );
+        assert!(calls.is_empty());
+        assert_eq!(c, "<tool_call>\n<function=grep>\nfoo");
+    }
+
+    #[test]
+    fn no_tools_reach_the_template_as_none() {
+        let src =
+            "{% if tools is not none %}T{% endif %}{% if documents is not none %}D{% endif %}ok";
+        let t = Template::new(src, "", "").unwrap();
+        let r = t
+            .render(&json!({ "messages": [{ "role": "user", "content": "hi" }] }))
+            .unwrap();
+        assert_eq!(r.prompt, "ok");
+    }
+
+    #[test]
+    fn tojson_honours_separators() {
+        let src = "{{ {'a': 1, 'b': [1, 2]} | tojson(separators=(',', ':')) }}";
+        let t = Template::new(src, "", "").unwrap();
+        let r = t
+            .render(&json!({ "messages": [{ "role": "user", "content": "hi" }] }))
+            .unwrap();
+        assert_eq!(r.prompt, r#"{"a":1,"b":[1,2]}"#);
+    }
+
+    #[test]
     fn parses_json_and_xml_tool_calls() {
         let mut r = rendered(false, true);
         r.tool_specs = vec![json!({ "type": "function", "function": { "name": "grep",
@@ -885,10 +998,13 @@ mod tests {
     #[test]
     fn python_style_json_and_dates() {
         assert_eq!(
-            python_json(&json!({ "a": [1, 2], "b": "<x>" }), None),
+            python_json(&json!({ "a": [1, 2], "b": "<x>" }), None, None),
             r#"{"a": [1, 2], "b": "<x>"}"#
         );
-        assert_eq!(python_json(&json!({ "a": 1 }), Some(2)), "{\n  \"a\": 1\n}");
+        assert_eq!(
+            python_json(&json!({ "a": 1 }), Some(2), None),
+            "{\n  \"a\": 1\n}"
+        );
         // 2026-12-12 01:02:03 UTC
         assert_eq!(
             strftime(1_797_037_323, "%d %b %Y %H:%M:%S"),
