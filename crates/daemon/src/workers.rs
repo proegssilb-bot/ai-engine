@@ -1,5 +1,6 @@
-//! Worker lifecycle: one process per loaded model (D3). Load = spawn the
-//! product binary as `worker`; unload = stop it, which returns all its memory.
+//! Worker lifecycle: one process per loaded model (D3), or per copy of it
+//! when its placement asks for several (#17). Load = spawn the product
+//! binary as `worker`; unload = stop it, which returns all its memory.
 
 use crate::config::Config;
 use aie_proto::worker::worker_client::WorkerClient;
@@ -18,6 +19,8 @@ use tonic::transport::Channel;
 pub struct Worker {
     /// The model reference it serves, as users name it.
     pub name: String,
+    /// Which copy of the model this is; 0 for the first or only one.
+    pub copy: u32,
     pub model_path: PathBuf,
     pub status: StatusReply,
     pub loaded_at: SystemTime,
@@ -46,6 +49,15 @@ impl Worker {
         let ka = (*self.keep_alive.lock().unwrap())?;
         let idle = self.last_used.lock().unwrap().elapsed();
         Some(SystemTime::now() + ka.saturating_sub(idle))
+    }
+
+    /// The model's name, with the copy for any but the first.
+    pub fn label(&self) -> String {
+        if self.copy == 0 {
+            self.name.clone()
+        } else {
+            format!("{} (copy {})", self.name, self.copy)
+        }
     }
 
     pub fn is_busy(&self) -> bool {
@@ -79,9 +91,20 @@ pub struct LoadSpec {
     pub n_ctx: u32,
 }
 
+impl LoadSpec {
+    /// The copies the placement asks for (one for automatic placement).
+    pub fn copies(&self) -> aie_plan::Copies {
+        match &self.placement {
+            Placement::Intent { intent } => intent.copies.clone(),
+            _ => aie_plan::Copies::default(),
+        }
+    }
+}
+
 pub struct Manager {
     cfg: Config,
-    workers: Mutex<HashMap<String, Arc<Worker>>>,
+    /// Each model's running copies.
+    workers: Mutex<HashMap<String, Vec<Arc<Worker>>>>,
     /// Loads happen one at a time: each needs to see the memory the previous one took.
     loading: Mutex<()>,
     seq: AtomicU64,
@@ -161,38 +184,95 @@ impl Manager {
         Ok(Lease(w))
     }
 
-    async fn alive(&self, name: &str) -> Option<Arc<Worker>> {
-        let w = self.workers.lock().await.get(name).cloned()?;
-        let exited = w.child.lock().await.try_wait().ok().flatten().is_some();
-        if exited {
-            self.workers.lock().await.remove(name);
-            return None;
+    /// A model's running copies, forgetting any whose process has exited.
+    async fn alive(&self, name: &str) -> Vec<Arc<Worker>> {
+        let ws = self
+            .workers
+            .lock()
+            .await
+            .get(name)
+            .cloned()
+            .unwrap_or_default();
+        let mut live = Vec::new();
+        for w in ws {
+            if w.child.lock().await.try_wait().ok().flatten().is_none() {
+                live.push(w);
+            } else {
+                self.forget(&w).await;
+            }
         }
-        Some(w)
+        live
+    }
+
+    async fn forget(&self, w: &Arc<Worker>) {
+        let mut all = self.workers.lock().await;
+        if let Some(ws) = all.get_mut(&w.name) {
+            ws.retain(|x| !Arc::ptr_eq(x, w));
+            if ws.is_empty() {
+                all.remove(&w.name);
+            }
+        }
+    }
+
+    /// The copy a request should use: an idle one if any, else the least
+    /// busy; `None` when another copy may be started instead.
+    fn pick(live: &[Arc<Worker>], copies: u32) -> Option<Arc<Worker>> {
+        let least = live
+            .iter()
+            .min_by_key(|w| (w.active.load(Ordering::SeqCst), w.copy))?;
+        if !least.is_busy() || live.len() >= copies as usize {
+            Some(least.clone())
+        } else {
+            None
+        }
     }
 
     async fn get_or_load(&self, spec: &LoadSpec) -> Result<Arc<Worker>, String> {
-        if let Some(w) = self.alive(&spec.name).await
-            && w.n_ctx >= spec.n_ctx
+        let copies = spec.copies().count();
+        let live = self.alive(&spec.name).await;
+        if live.iter().all(|w| w.n_ctx >= spec.n_ctx)
+            && let Some(w) = Self::pick(&live, copies)
         {
             return Ok(w);
         }
         let _one = self.loading.lock().await;
-        if let Some(w) = self.alive(&spec.name).await {
-            if w.n_ctx >= spec.n_ctx {
-                return Ok(w);
-            }
+        let live = self.alive(&spec.name).await;
+        if live.iter().any(|w| w.n_ctx < spec.n_ctx) {
             // a bigger context was asked for: reload
             self.unload(&spec.name).await;
+        } else if let Some(w) = Self::pick(&live, copies) {
+            return Ok(w);
         }
-        match self.spawn(spec).await {
+        let live = self.alive(&spec.name).await;
+        let free = (0..copies).find(|k| live.iter().all(|w| w.copy != *k));
+        let copy = match (free, Self::pick(&live, u32::MAX)) {
+            (Some(k), _) => k,
+            // every copy number is taken (the count was lowered meanwhile)
+            (None, Some(w)) => return Ok(w),
+            (None, None) => 0,
+        };
+        if let Some(busy) = Self::pick(&live, u32::MAX) {
+            // an extra copy only if it fits as things are; never by
+            // unloading other models, and the busy copies still serve
+            return match self.spawn(spec, copy).await {
+                Ok(w) => Ok(w),
+                Err(e) => {
+                    eprintln!(
+                        "{}: copy {copy} didn't load, sharing a running one: {e}",
+                        spec.name
+                    );
+                    Ok(busy)
+                }
+            };
+        }
+        match self.spawn(spec, copy).await {
             Ok(w) => Ok(w),
             Err(first) => {
                 // Out of memory is the likeliest cause: free idle models and retry once.
                 if self.unload_idle().await == 0 {
                     return Err(first);
                 }
-                self.spawn(spec).await.map_err(|e| {
+                self.spawn(spec, copy).await.map_err(|e| {
                     format!("{e}\n(retried after unloading idle models; first attempt: {first})")
                 })
             }
@@ -246,7 +326,7 @@ impl Manager {
         serde_json::from_slice(&out.stdout).map_err(|e| format!("dry run output: {e}"))
     }
 
-    async fn spawn(&self, spec: &LoadSpec) -> Result<Arc<Worker>, String> {
+    async fn spawn(&self, spec: &LoadSpec, copy: u32) -> Result<Arc<Worker>, String> {
         let run = self.cfg.home.join("run");
         let logs = self.cfg.home.join("logs");
         let sockets = socket_dir();
@@ -270,7 +350,11 @@ impl Manager {
             ));
         }
         let cfg_path = run.join(format!("{}-{id}.json", sanitize(&spec.name)));
-        let log_path = logs.join(format!("{}.log", sanitize(&spec.name)));
+        let log_path = if copy == 0 {
+            logs.join(format!("{}.log", sanitize(&spec.name)))
+        } else {
+            logs.join(format!("{}.copy{copy}.log", sanitize(&spec.name)))
+        };
         let wcfg = self.worker_config(spec);
         let json = serde_json::to_vec_pretty(&wcfg).map_err(|e| e.to_string())?;
         tokio::fs::write(&cfg_path, json)
@@ -295,6 +379,22 @@ impl Manager {
         } else {
             Command::new(&self.cfg.worker_exe)
         };
+        if let Some(gpus) = spec.copies().gpus_of(copy) {
+            // the copy sees only its GPUs, numbered from 0 in the order
+            // given; one variable per backend (CUDA, ROCm, Vulkan)
+            let list = gpus
+                .iter()
+                .map(u32::to_string)
+                .collect::<Vec<_>>()
+                .join(",");
+            for var in [
+                "CUDA_VISIBLE_DEVICES",
+                "HIP_VISIBLE_DEVICES",
+                "GGML_VK_VISIBLE_DEVICES",
+            ] {
+                cmd.env(var, &list);
+            }
+        }
         let mut child = cmd
             .arg("worker")
             .arg("--config")
@@ -333,6 +433,7 @@ impl Manager {
         };
         let w = Arc::new(Worker {
             name: spec.name.clone(),
+            copy,
             model_path: spec.path.clone(),
             n_ctx: status.n_ctx,
             status,
@@ -347,52 +448,68 @@ impl Manager {
         self.workers
             .lock()
             .await
-            .insert(spec.name.clone(), w.clone());
+            .entry(spec.name.clone())
+            .or_default()
+            .push(w.clone());
         Ok(w)
     }
 
-    /// Stop a model's worker. Returns whether one was running.
+    /// Stop all of a model's copies. Returns whether any was running.
     pub async fn unload(&self, name: &str) -> bool {
-        let Some(w) = self.workers.lock().await.remove(name) else {
+        let Some(ws) = self.workers.lock().await.remove(name) else {
             return false;
         };
-        stop(&w).await;
-        true
+        for w in &ws {
+            stop(w).await;
+        }
+        !ws.is_empty()
+    }
+
+    /// Stop one copy.
+    async fn unload_one(&self, w: &Arc<Worker>) {
+        self.forget(w).await;
+        stop(w).await;
     }
 
     /// Unload every worker not serving a request. Returns how many.
     pub async fn unload_idle(&self) -> usize {
-        let idle: Vec<String> = self
-            .workers
-            .lock()
+        let idle: Vec<Arc<Worker>> = self
+            .list()
             .await
-            .values()
+            .into_iter()
             .filter(|w| !w.is_busy())
-            .map(|w| w.name.clone())
             .collect();
-        for n in &idle {
-            self.unload(n).await;
+        for w in &idle {
+            self.unload_one(w).await;
         }
         idle.len()
     }
 
+    /// Every running worker, copies of a model together.
     pub async fn list(&self) -> Vec<Arc<Worker>> {
-        let mut v: Vec<Arc<Worker>> = self.workers.lock().await.values().cloned().collect();
-        v.sort_by(|a, b| a.name.cmp(&b.name));
-        v
-    }
-
-    pub async fn get(&self, name: &str) -> Option<Arc<Worker>> {
-        self.alive(name).await
-    }
-
-    /// Unload idle workers whose keep-alive has run out; call periodically.
-    pub async fn reap(&self) {
-        let expired: Vec<String> = self
+        let mut v: Vec<Arc<Worker>> = self
             .workers
             .lock()
             .await
             .values()
+            .flatten()
+            .cloned()
+            .collect();
+        v.sort_by(|a, b| (&a.name, a.copy).cmp(&(&b.name, b.copy)));
+        v
+    }
+
+    /// A model's first running copy.
+    pub async fn get(&self, name: &str) -> Option<Arc<Worker>> {
+        self.alive(name).await.into_iter().min_by_key(|w| w.copy)
+    }
+
+    /// Unload idle workers whose keep-alive has run out; call periodically.
+    pub async fn reap(&self) {
+        let expired: Vec<Arc<Worker>> = self
+            .list()
+            .await
+            .into_iter()
             .filter(|w| {
                 !w.is_busy()
                     && match *w.keep_alive.lock().unwrap() {
@@ -400,10 +517,9 @@ impl Manager {
                         None => false,
                     }
             })
-            .map(|w| w.name.clone())
             .collect();
-        for n in expired {
-            self.unload(&n).await;
+        for w in &expired {
+            self.unload_one(w).await;
         }
     }
 

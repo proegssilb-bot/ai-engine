@@ -100,6 +100,66 @@ pub struct Intent {
     /// of the GPU hosting the model's layers. Never split across nodes.
     #[serde(default)]
     pub host_node: Option<u32>,
+    /// How many copies of the model to serve at once, each placed as above
+    /// in a worker of its own (#17). Absent = one.
+    #[serde(default, skip_serializing_if = "Copies::is_one")]
+    pub copies: Copies,
+}
+
+/// Copies of one model, for serving requests side by side.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Copies {
+    /// How many; 0 and 1 both mean one.
+    #[serde(default)]
+    pub count: u32,
+    /// The GPUs each copy may use, by copy: `[[0], [1]]` puts copy 0 on
+    /// GPU 0 and copy 1 on GPU 1 (one copy per GPU). Inside a copy, the
+    /// intent's GPU numbers count its own GPUs, so `Gpu(0)` is the first
+    /// one listed. A copy without an entry sees every GPU, so copies can
+    /// also each be split across the same GPUs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gpus: Vec<Vec<u32>>,
+}
+
+impl Copies {
+    pub fn count(&self) -> u32 {
+        self.count.max(1)
+    }
+
+    pub fn is_one(&self) -> bool {
+        self.count() == 1 && self.gpus.is_empty()
+    }
+
+    /// The GPUs copy `k` may use; `None` = all of them.
+    pub fn gpus_of(&self, k: u32) -> Option<&[u32]> {
+        self.gpus.get(k as usize).map(Vec::as_slice)
+    }
+
+    /// Check against an intent that uses GPUs `0..used`.
+    pub fn check(&self, used: u32) -> Result<(), String> {
+        if self.gpus.len() > self.count() as usize {
+            return Err(format!(
+                "copies.gpus lists {} copies but count is {}",
+                self.gpus.len(),
+                self.count()
+            ));
+        }
+        for (k, g) in self.gpus.iter().enumerate() {
+            if (g.len() as u32) < used {
+                return Err(format!(
+                    "copy {k} is given {} GPU(s) but the placement uses {used}",
+                    g.len()
+                ));
+            }
+            let mut seen = g.clone();
+            seen.sort_unstable();
+            seen.dedup();
+            if seen.len() != g.len() {
+                return Err(format!("copy {k} lists a GPU twice"));
+            }
+        }
+        Ok(())
+    }
 }
 
 impl Intent {
@@ -114,6 +174,7 @@ impl Intent {
             expert_cache_bytes: 0,
             allow_repack: false,
             host_node: None,
+            copies: Copies::default(),
         }
     }
 }
@@ -181,5 +242,51 @@ mod tests {
         i.host_node = Some(1);
         let back: Intent = serde_json::from_str(&serde_json::to_string(&i).unwrap()).unwrap();
         assert_eq!(back.host_node, Some(1));
+    }
+}
+
+#[cfg(test)]
+mod copies_tests {
+    use super::*;
+
+    #[test]
+    fn copies_are_checked_against_the_gpus_the_placement_uses() {
+        let one = Copies::default();
+        assert!(one.is_one() && one.count() == 1 && one.check(2).is_ok());
+        let per_gpu = Copies {
+            count: 2,
+            gpus: vec![vec![0], vec![1]],
+        };
+        assert!(per_gpu.check(1).is_ok());
+        assert_eq!(per_gpu.gpus_of(1), Some(&[1][..]));
+        // the placement uses two GPUs, but each copy has one
+        assert!(per_gpu.check(2).is_err());
+        // more GPU lists than copies
+        let too_many = Copies {
+            count: 1,
+            gpus: vec![vec![0], vec![1]],
+        };
+        assert!(too_many.check(1).is_err());
+        let twice = Copies {
+            count: 1,
+            gpus: vec![vec![0, 0]],
+        };
+        assert!(twice.check(1).is_err());
+        // without GPU lists every copy sees all GPUs
+        let shared = Copies {
+            count: 2,
+            gpus: vec![],
+        };
+        assert_eq!(shared.gpus_of(0), None);
+        assert!(shared.check(2).is_ok());
+    }
+
+    #[test]
+    fn an_intent_without_copies_reads_and_writes_as_before() {
+        let i = Intent::all_on(Tier::Ram, 512);
+        let text = serde_json::to_string(&i).unwrap();
+        assert!(!text.contains("copies"));
+        let back: Intent = serde_json::from_str(&text).unwrap();
+        assert_eq!(back.copies.count(), 1);
     }
 }

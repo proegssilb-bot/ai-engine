@@ -283,6 +283,78 @@ async fn serve_load_chat_place() {
         .unwrap();
     assert_eq!(r.status().as_u16(), 200);
 
+    // two copies (#17): requests side by side each get one
+    let mut two = other.clone();
+    two["copies"] = json!({ "count": 2 });
+    let r = c
+        .put(format!("{base}/api/aie/placement"))
+        .json(&json!({ "model": MODEL, "intent": two, "reload": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 200);
+    // the first is streaming (so copy 0 is busy) when the second arrives
+    let mut first = c
+        .post(format!("{base}/api/generate"))
+        .json(&json!({ "model": MODEL, "prompt": "Count to fifty.", "options": { "num_predict": 40 } }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(first.status().as_u16(), 200);
+    assert!(first.chunk().await.unwrap().is_some());
+    let (code, v) = post(
+        &c,
+        &base,
+        "/api/generate",
+        json!({ "model": MODEL, "prompt": "Hi", "stream": false, "options": { "num_predict": 3 } }),
+    )
+    .await;
+    assert_eq!(code, 200, "{v}");
+    let rest = first.text().await.unwrap();
+    assert!(rest.contains("\"done\":true"), "{rest}");
+    let ps: Value = c
+        .get(format!("{base}/api/ps"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let copies: Vec<u64> = ps["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|m| m["copy"].as_u64())
+        .collect();
+    assert_eq!(copies, vec![0, 1], "{ps}");
+    // unloading the model stops every copy
+    let r = c
+        .put(format!("{base}/api/aie/placement"))
+        .json(&json!({ "model": MODEL, "intent": other, "reload": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 200);
+    let ps: Value = c
+        .get(format!("{base}/api/ps"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ps["models"].as_array().unwrap().len(), 0, "{ps}");
+    // GPUs for more copies than asked for are refused
+    let mut wrong = other.clone();
+    wrong["copies"] = json!({ "count": 1, "gpus": [[0], [1]] });
+    let r = c
+        .put(format!("{base}/api/aie/placement"))
+        .json(&json!({ "model": MODEL, "intent": wrong }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 400);
+
     // a placement that can't work is refused before it's saved
     let bad = json!({ "n_ctx": 2048, "layers": [{ "tier": "Disk", "amount": "Rest" }], "subsystems": {}, "embeddings": null, "output": null, "expert_cache_bytes": 0, "allow_repack": false });
     let r = c

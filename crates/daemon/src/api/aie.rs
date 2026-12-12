@@ -66,7 +66,7 @@ pub async fn live_stats(w: &Worker) -> Value {
 pub async fn stats(st: State) -> Json<Value> {
     let mut out = serde_json::Map::new();
     for w in st.0.workers.list().await {
-        out.insert(w.name.clone(), live_stats(&w).await);
+        out.insert(w.label(), live_stats(&w).await);
     }
     Json(Value::Object(out))
 }
@@ -271,6 +271,7 @@ pub async fn put_placement(st: State, Body(r): Body<PutReq>) -> Result<Json<Valu
         let a = anatomy(&res.path)?;
         let gpus = intent_gpus(i);
         aie_plan::plan(&a, i, gpus).map_err(|e| ApiError::bad_request(e.to_string()))?;
+        i.copies.check(gpus).map_err(ApiError::bad_request)?;
         // The socket must exist here (the daemon reads the same sysfs the workers do).
         let topo = aie_worker::numa::Topology::read(std::path::Path::new("/"));
         aie_worker::numa::choose(&topo, i.host_node, &[], &[]).map_err(ApiError::bad_request)?;
@@ -571,6 +572,7 @@ pub async fn machine(st: State) -> Result<Json<Value>, ApiError> {
         let host = live_stats(&w).await["host"].clone();
         models.push(json!({
             "model": w.name,
+            "copy": w.copy,
             "bytes_by_tier": by,
             "planned": planned_by_subsystem(&a, &plan),
             // what the live context allocated per device and on the host
