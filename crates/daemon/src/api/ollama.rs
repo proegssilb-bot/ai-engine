@@ -17,8 +17,79 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::time::{Duration, SystemTime};
 
+/// The ollama release whose API this compatibility layer targets. Clients
+/// compare `/api/version` against minimums of their own (Open WebUI refused
+/// old ollamas), so this is an ollama version, not ai-engine's. 0.9.0 added
+/// `think`, the newest request field handled here.
+pub const OLLAMA_API_VERSION: &str = "0.9.0";
+
 pub async fn version() -> Json<Value> {
-    Json(json!({ "version": env!("CARGO_PKG_VERSION") }))
+    Json(json!({
+        "version": OLLAMA_API_VERSION,
+        "aie_version": env!("CARGO_PKG_VERSION"),
+    }))
+}
+
+/// `general.file_type` (llama.cpp's `llama_ftype`) as ollama names it.
+pub fn file_type_name(ft: u64) -> Option<&'static str> {
+    Some(match ft {
+        0 => "F32",
+        1 => "F16",
+        2 => "Q4_0",
+        3 => "Q4_1",
+        7 => "Q8_0",
+        8 => "Q5_0",
+        9 => "Q5_1",
+        10 => "Q2_K",
+        11 => "Q3_K_S",
+        12 => "Q3_K_M",
+        13 => "Q3_K_L",
+        14 => "Q4_K_S",
+        15 => "Q4_K_M",
+        16 => "Q5_K_S",
+        17 => "Q5_K_M",
+        18 => "Q6_K",
+        19 => "IQ2_XXS",
+        20 => "IQ2_XS",
+        21 => "Q2_K_S",
+        22 => "IQ3_XS",
+        23 => "IQ3_XXS",
+        24 => "IQ1_S",
+        25 => "IQ4_NL",
+        26 => "IQ3_S",
+        27 => "IQ3_M",
+        28 => "IQ2_S",
+        29 => "IQ2_M",
+        30 => "IQ4_XS",
+        31 => "IQ1_M",
+        32 => "BF16",
+        36 => "TQ1_0",
+        37 => "TQ2_0",
+        38 => "MXFP4",
+        39 => "NVFP4",
+        40 => "Q1_0",
+        41 => "Q2_0",
+        42 => "F8_E4M3",
+        _ => return None,
+    })
+}
+
+/// ollama's `capabilities`, from what the chat template can do.
+pub fn capabilities(template: &str) -> Vec<&'static str> {
+    let mut out = vec!["completion"];
+    if template.contains("tools") || template.contains("tool_calls") {
+        out.push("tools");
+    }
+    if ["enable_thinking", "reasoning_content", "<think>"]
+        .iter()
+        .any(|k| template.contains(k))
+    {
+        out.push("thinking");
+    }
+    if template.contains("suffix") {
+        out.push("insert");
+    }
+    out
 }
 
 #[derive(Deserialize, Default)]
@@ -285,10 +356,13 @@ pub fn details(path: &std::path::Path) -> Value {
     for t in &g.tensors {
         *by_type.entry(t.ty.to_string().to_uppercase()).or_default() += t.size;
     }
-    let quant = by_type
-        .into_iter()
-        .max_by_key(|(_, b)| *b)
-        .map(|(t, _)| t)
+    // the file's own label, as ollama reports it; the type holding the most
+    // bytes only when there's none (mixed quants rarely match it)
+    let quant = g
+        .get_u64("general.file_type")
+        .and_then(file_type_name)
+        .map(String::from)
+        .or_else(|| by_type.into_iter().max_by_key(|(_, b)| *b).map(|(t, _)| t))
         .unwrap_or_default();
     let size = if params >= 1_000_000_000 {
         format!("{:.1}B", params as f64 / 1e9)
@@ -357,7 +431,7 @@ pub async fn show(st: State, Body(r): Body<ModelReq>) -> Result<Json<Value>, Api
         "template": template,
         "details": details(&res.path),
         "model_info": info,
-        "capabilities": ["completion"],
+        "capabilities": capabilities(&template),
         "modified_at": rfc3339(SystemTime::now()),
     })))
 }
@@ -456,4 +530,51 @@ pub async fn ps(st: State) -> Json<Value> {
         }));
     }
     Json(json!({ "models": list }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aie_gguf::{GgmlType, Value as G};
+
+    fn gguf(name: &str, file_type: Option<u32>) -> std::path::PathBuf {
+        let path = std::env::temp_dir().join(format!("aie-{name}-{}.gguf", std::process::id()));
+        let mut w = aie_gguf::write::Writer::new().str("general.architecture", "llama");
+        if let Some(ft) = file_type {
+            w = w.kv("general.file_type", G::U32(ft));
+        }
+        // most bytes in Q6_K, as in a mixed "Q4_K_M" quant
+        let w = w
+            .tensor("blk.0.ffn_down.weight", GgmlType::Q6_K, &[256, 64])
+            .tensor("blk.0.attn_q.weight", GgmlType::Q4_K, &[256, 16]);
+        w.write(std::fs::File::create(&path).unwrap()).unwrap();
+        path
+    }
+
+    #[test]
+    fn quantization_level_is_the_files_own_label() {
+        let p = gguf("ft", Some(15));
+        let d = details(&p);
+        std::fs::remove_file(&p).ok();
+        assert_eq!(d["quantization_level"], "Q4_K_M");
+        // without a label: the type holding the most bytes
+        let p = gguf("noft", None);
+        let d = details(&p);
+        std::fs::remove_file(&p).ok();
+        assert_eq!(d["quantization_level"], "Q6_K");
+        assert_eq!(file_type_name(26), Some("IQ3_S"));
+        assert_eq!(file_type_name(39), Some("NVFP4"));
+        assert_eq!(file_type_name(1024), None);
+    }
+
+    #[test]
+    fn capabilities_follow_the_chat_template() {
+        assert_eq!(capabilities(""), vec!["completion"]);
+        let qwen = "{%- if tools %}...{%- if enable_thinking is defined %}<think>";
+        assert_eq!(capabilities(qwen), vec!["completion", "tools", "thinking"]);
+        assert_eq!(
+            capabilities("{{ prefix }}<fim>{{ suffix }}"),
+            vec!["completion", "insert"]
+        );
+    }
 }

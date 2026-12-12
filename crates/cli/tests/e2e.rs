@@ -89,6 +89,22 @@ async fn serve_load_chat_place() {
     );
     assert_eq!(v["done"], true);
 
+    // ollama compatibility: the file's quant label, the template's
+    // capabilities, and an ollama version clients accept
+    let (code, v) = post(&c, &base, "/api/show", json!({ "model": MODEL })).await;
+    assert_eq!(code, 200, "{v}");
+    assert_eq!(v["details"]["quantization_level"], "Q8_0", "{v}");
+    assert_eq!(v["capabilities"], json!(["completion", "tools", "thinking"]));
+    let ver: Value = c
+        .get(format!("{base}/api/version"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_ne!(ver["version"], "0.0.0", "{ver}");
+
     // OpenAI chat
     let (code, v) = post(
         &c,
