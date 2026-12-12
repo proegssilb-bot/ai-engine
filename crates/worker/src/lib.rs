@@ -726,6 +726,8 @@ mod tests {
             context_train: None,
             moe: None,
             kv: None,
+            kv_heads_by_layer: Vec::new(),
+            recurrent: None,
             parts: vec![
                 part("token_embd", Subsystem::Embeddings, None, 10),
                 part("blk.0.attn_q", Subsystem::Attention, Some(0), 10),
@@ -796,6 +798,8 @@ mod tests {
             context_train: None,
             moe: None,
             kv: None,
+            kv_heads_by_layer: Vec::new(),
+            recurrent: None,
             parts: vec![
                 part("blk.0.attn_q", Subsystem::Attention, Some(0), 5),
                 part("blk.0.attn_k", Subsystem::Attention, Some(0), 5),
