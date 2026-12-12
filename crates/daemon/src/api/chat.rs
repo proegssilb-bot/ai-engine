@@ -231,6 +231,9 @@ mod tests {
         assert!(from_openai(banana.as_object().unwrap()).is_err());
         let xhigh = json!({ "messages": [{ "role": "user", "content": "hi" }], "reasoning_effort": "xhigh" });
         assert!(from_openai(xhigh.as_object().unwrap()).is_ok());
+        let max =
+            json!({ "messages": [{ "role": "user", "content": "hi" }], "reasoning_effort": "max" });
+        assert!(from_openai(max.as_object().unwrap()).is_ok());
         let image = json!({ "messages": [{ "role": "user", "content": [
             { "type": "text", "text": "what is this?" },
             { "type": "image_url", "image_url": { "url": "data:," } }
