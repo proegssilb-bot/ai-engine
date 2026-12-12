@@ -387,6 +387,34 @@ fn neutralize_generation_tags(source: &str) -> String {
 /// Ollama's and Qwen 4's).
 const EFFORT_LEVELS: &[&str] = &["minimal", "low", "medium", "high", "xhigh", "max"];
 
+/// The effort levels a template names: those quoted in a statement
+/// (`{% ... %}`) that reads `reasoning_effort`, such as Qwen 4's
+/// `reasoning_effort not in ('xhigh', 'high', 'low', 'off')`. Comments,
+/// output and statements about other things don't count. Empty unless it
+/// names two or more, as a template that names one takes any level.
+fn named_efforts(source: &str) -> Vec<&'static str> {
+    let mut named = Vec::new();
+    let mut rest = source;
+    while let Some(start) = rest.find("{%") {
+        let tag = &rest[start + 2..];
+        let Some(end) = tag.find("%}") else {
+            break;
+        };
+        let stmt = &tag[..end];
+        if stmt.contains("reasoning_effort") {
+            for l in EFFORT_LEVELS {
+                if !named.contains(l)
+                    && (stmt.contains(&format!("'{l}'")) || stmt.contains(&format!("\"{l}\"")))
+                {
+                    named.push(*l);
+                }
+            }
+        }
+        rest = &tag[end + 2..];
+    }
+    if named.len() >= 2 { named } else { Vec::new() }
+}
+
 impl Template {
     /// The effort to give the template for a requested one: as asked, unless
     /// the template names its levels and not this one; then the closest
@@ -429,22 +457,7 @@ impl Template {
             .map_err(|e| format!("the chat template doesn't parse: {e}"))?;
         let effort_off = source.contains("reasoning_effort")
             && (source.contains("'off'") || source.contains("\"off\""));
-        let efforts: Vec<&'static str> = if source.contains("reasoning_effort") {
-            EFFORT_LEVELS
-                .iter()
-                .copied()
-                .filter(|l| {
-                    source.contains(&format!("'{l}'")) || source.contains(&format!("\"{l}\""))
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
-        let efforts = if efforts.len() >= 2 {
-            efforts
-        } else {
-            Vec::new()
-        };
+        let efforts = named_efforts(source);
         Ok(Template {
             env,
             bos: bos.into(),
@@ -909,6 +922,14 @@ mod tests {
         // a template that names no levels gets what was asked
         let any = Template::new("{{ reasoning_effort }}", "", "").unwrap();
         let r = any
+            .render(&json!({ "messages": msgs, "reasoning_effort": "medium" }))
+            .unwrap();
+        assert_eq!(r.prompt, "medium");
+        // levels quoted outside a statement about the effort don't count
+        let src = "{#- 'low' or 'high' -#}{%- if false -%}{{ 'low' }}{{ 'high' }}{%- endif -%}\
+                   {%- set y = 'low' if x else 'high' -%}{{- reasoning_effort -}}";
+        let loose = Template::new(src, "", "").unwrap();
+        let r = loose
             .render(&json!({ "messages": msgs, "reasoning_effort": "medium" }))
             .unwrap();
         assert_eq!(r.prompt, "medium");
