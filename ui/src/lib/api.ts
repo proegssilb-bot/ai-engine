@@ -145,6 +145,10 @@ export interface Placement {
     supported: boolean
     layers: number
     moe: { experts: number; experts_used: number } | null
+    /** KV cache shape; `layers` counts only layers with attention K/V */
+    kv: { layers: number; kv_heads: number; key_len: number; value_len: number } | null
+    /** hybrid models: fixed-size state of the layers without a KV cache, per sequence */
+    recurrent: { layers: number; bytes_per_layer: number } | null
     bytes: number
     subsystems: Record<string, number>
   }
@@ -155,6 +159,10 @@ export interface Placement {
     description: string
     n_ctx: number
     misplaced: number
+    /** automatic placement: the plan is what the load check measured, so there's nothing to verify it against */
+    plan_measured: boolean
+    /** of those, weights the check never located, which keep llama.cpp's predicted tier */
+    unmeasured: number
     load_ms: number
     /** subsystem label -> tier key (gpu0, ram, disk) -> bytes */
     planned: Record<string, Record<string, number>>
