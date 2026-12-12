@@ -271,7 +271,8 @@ fn hybrid_counts_kv_only_in_attention_layers() {
 
 /// A multi-token-prediction head after the trunk (Qwen 4, GLM 4.5): the
 /// last `nextn_predict_layers` blocks, which llama.cpp skips unless it is
-/// asked for speculative decoding, aren't layers, parts or KV.
+/// asked for speculative decoding, have no parts or KV, but still count as
+/// layers.
 #[test]
 fn mtp_layers_are_left_out() {
     use aie_gguf::Value;
@@ -299,7 +300,8 @@ fn mtp_layers_are_left_out() {
     w = w.tensor("blk.4.nextn.eh_proj.weight", GgmlType::F32, &[4]);
     w.write_header_file(&p).unwrap();
     let a = Anatomy::from_gguf(&Gguf::open_header(&p).unwrap()).unwrap();
-    assert_eq!(a.layers, 4);
+    // still a layer, as llama.cpp numbers layers for n_gpu_layers
+    assert_eq!(a.layers, 5);
     assert!(
         a.parts.iter().all(|p| !p.name.starts_with("blk.4.")),
         "{:?}",
@@ -308,6 +310,19 @@ fn mtp_layers_are_left_out() {
     assert_eq!(a.parts.len(), 16);
     assert_eq!(a.kv_heads_by_layer, [2, 2, 2, 2]);
     assert_eq!(a.kv.unwrap().layers, 4);
+    assert_eq!(a.kv_bytes(4, 1000, 2), 0);
+    assert_eq!(a.recurrent_bytes(4), 0);
+    // more MTP blocks than blocks is bad metadata
+    Writer::new()
+        .str("general.architecture", "qwen4exp")
+        .u32("qwen4exp.block_count", 2)
+        .u32("qwen4exp.nextn_predict_layers", 3)
+        .write_header_file(&p)
+        .unwrap();
+    assert!(matches!(
+        Anatomy::from_gguf(&Gguf::open_header(&p).unwrap()),
+        Err(Error::BadMetadata(_))
+    ));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
