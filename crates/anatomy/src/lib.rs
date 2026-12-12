@@ -211,7 +211,8 @@ pub struct Anatomy {
     /// `None` if the metadata doesn't describe attention heads.
     pub kv: Option<KvShape>,
     /// KV heads per layer (index = layer); 0 where a layer has no KV cache.
-    /// Empty when `kv` is `None`.
+    /// Empty when `kv` is `None`, and shorter than `layers` when the last
+    /// blocks are skipped MTP heads, which have none.
     pub kv_heads_by_layer: Vec<u32>,
     /// Hybrid models: the state of the layers without a KV cache.
     pub recurrent: Option<RecurrentShape>,
@@ -243,6 +244,24 @@ impl Anatomy {
             )));
         }
         let layers = layers as u32;
+        // The last `nextn_predict_layers` blocks are multi-token-prediction
+        // heads (GLM 4.5, Qwen3-Next, Qwen 4). llama.cpp loads them only for
+        // speculative decoding, which this engine doesn't ask for, and gives
+        // them no KV cache or recurrent state; so their tensors are left out
+        // of the parts, the plan and the estimates. They still count in
+        // `layers`, as in llama.cpp's `n_gpu_layers` and `tensor_split`,
+        // which number layers over every block. A file that is all MTP
+        // blocks (no trunk) is taken as it is, as llama.cpp does.
+        let nextn = key("nextn_predict_layers").unwrap_or(0);
+        if nextn > u64::from(layers) {
+            return Err(Error::BadMetadata(format!(
+                "{arch}.nextn_predict_layers is {nextn}, more than the {layers} blocks"
+            )));
+        }
+        let trunk = match layers - nextn as u32 {
+            0 => layers,
+            t => t,
+        };
 
         let moe = match (key("expert_count"), key("expert_used_count")) {
             (Some(e), Some(u)) if e > 0 => Some(MoeShape {
@@ -259,6 +278,11 @@ impl Anatomy {
                 return Err(Error::DuplicateTensor(t.name.clone()));
             }
             let (subsystem, layer) = classify(&t.name);
+            if let Some(l) = layer
+                && (trunk..layers).contains(&l)
+            {
+                continue;
+            }
             if let Some(l) = layer
                 && l >= layers
             {
@@ -277,12 +301,12 @@ impl Anatomy {
             });
         }
 
-        let (kv, kv_heads_by_layer) = match kv_layout(g, layers, &parts)? {
+        let (kv, kv_heads_by_layer) = match kv_layout(g, trunk, layers, &parts)? {
             Some((shape, by_layer)) => (Some(shape), by_layer),
             None => (None, Vec::new()),
         };
         let recurrent = kv.and_then(|kv| {
-            let layers = layers - kv.layers;
+            let layers = trunk - kv.layers;
             let bytes_per_layer = recurrent_state_bytes(g)?;
             (layers > 0).then_some(RecurrentShape {
                 layers,
@@ -403,7 +427,15 @@ fn layer_has_kv(names: &[&str]) -> bool {
 /// layer: a table that's missing layers (a partial header, the first file
 /// of a split model) says nothing about the missing ones, so then every
 /// layer keeps its cache.
-fn kv_layout(g: &Gguf, layers: u32, parts: &[Part]) -> Result<Option<(KvShape, Vec<u32>)>, Error> {
+/// `layers` is the trunk; a per-layer array may also have an entry for
+/// every block, MTP heads included (`all_layers`), and only the first
+/// `layers` count.
+fn kv_layout(
+    g: &Gguf,
+    layers: u32,
+    all_layers: u32,
+    parts: &[Part],
+) -> Result<Option<(KvShape, Vec<u32>)>, Error> {
     let key = |s: &str| g.arch_u64(s);
     let Some(arch) = g.architecture() else {
         return Ok(None);
@@ -416,13 +448,19 @@ fn kv_layout(g: &Gguf, layers: u32, parts: &[Part]) -> Result<Option<(KvShape, V
     let kv_key = g.get(&kv_name);
     let by_layer: Vec<u32> = match kv_key.and_then(|v| v.as_array()) {
         Some(a) => {
-            if a.len() != layers as usize {
+            if a.len() != layers as usize && a.len() != all_layers as usize {
+                let blocks = if all_layers == layers {
+                    String::new()
+                } else {
+                    format!(" (or {all_layers}, counting the MTP blocks)")
+                };
                 return Err(Error::BadMetadata(format!(
-                    "{kv_name} has {} entries for {layers} layers",
+                    "{kv_name} has {} entries for {layers} layers{blocks}",
                     a.len()
                 )));
             }
             a.iter()
+                .take(layers as usize)
                 .map(|v| v.as_u64().and_then(|h| u32::try_from(h).ok()))
                 .collect::<Option<Vec<u32>>>()
                 .ok_or_else(|| Error::BadMetadata(format!("{kv_name} has a non-integer entry")))?
