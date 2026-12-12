@@ -51,9 +51,12 @@ const OPENAI_PASSTHROUGH: &[&str] = &[
 ];
 
 /// Reasoning effort levels a request may ask for: OpenAI's, ollama's
-/// `think` levels, "xhigh" (Qwen 4), and "none"/"off" for no thinking (as
-/// llama-server).
-const EFFORTS: &[&str] = &["none", "off", "minimal", "low", "medium", "high", "xhigh"];
+/// `think` levels, "xhigh" (Qwen 4), "max", and "none"/"off" for no
+/// thinking (as llama-server). The worker gives a template that names its
+/// own levels the closest one it has.
+const EFFORTS: &[&str] = &[
+    "none", "off", "minimal", "low", "medium", "high", "xhigh", "max",
+];
 
 fn check_effort(e: &str) -> Result<(), ApiError> {
     if EFFORTS.contains(&e) {
