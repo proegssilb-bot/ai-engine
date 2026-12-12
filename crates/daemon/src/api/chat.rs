@@ -125,7 +125,14 @@ pub fn from_ollama(
     check_roles(messages)?;
     let mut msgs = Vec::new();
     // ids for calls that came without one: unique across the conversation,
-    // so a template pairing calls with results never sees two the same
+    // ids the client gave included, so a template pairing calls with results
+    // never sees two the same
+    let mut used: std::collections::HashSet<String> = messages
+        .iter()
+        .filter_map(|m| m.get("tool_calls")?.as_array())
+        .flatten()
+        .filter_map(|c| c.get("id")?.as_str().map(String::from))
+        .collect();
     let mut next_id = 0;
     for m in messages {
         let mut o = Map::new();
@@ -157,9 +164,12 @@ pub fn from_ollama(
                         .get("id")
                         .and_then(Value::as_str)
                         .map(String::from)
-                        .unwrap_or_else(|| {
+                        .unwrap_or_else(|| loop {
+                            let id = format!("call_{next_id}");
                             next_id += 1;
-                            format!("call_{}", next_id - 1)
+                            if used.insert(id.clone()) {
+                                break id;
+                            }
                         });
                     json!({ "id": id, "type": "function", "function": { "name": f["name"], "arguments": args } })
                 })
@@ -251,6 +261,16 @@ mod tests {
         let mut two = messages.clone();
         two.push(messages[1].clone());
         let r = from_ollama(&two, None, None).unwrap();
+        assert_eq!(r["messages"][1]["tool_calls"][0]["id"], "call_0");
+        assert_eq!(r["messages"][3]["tool_calls"][0]["id"], "call_1");
+        // an id the client gave isn't handed out again
+        let mut given = two.clone();
+        given[1]["tool_calls"][0]["id"] = json!("call_0");
+        given[3]["tool_calls"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("id");
+        let r = from_ollama(&given, None, None).unwrap();
         assert_eq!(r["messages"][1]["tool_calls"][0]["id"], "call_0");
         assert_eq!(r["messages"][3]["tool_calls"][0]["id"], "call_1");
     }

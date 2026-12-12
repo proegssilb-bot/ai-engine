@@ -176,13 +176,21 @@ struct Loaded {
     host_alloc: numa::HostAlloc,
     /// The model's Jinja chat template, or why there's none usable.
     template: Result<Arc<chat::Template>, String>,
+    /// Its named `tool_use` variant, if it has one: what a request offering
+    /// tools is rendered with (as llama.cpp's server does). Other named
+    /// variants (`rag`, say) aren't chosen by anything in a request.
+    tool_template: Option<Arc<chat::Template>>,
 }
 
-/// The chat template from a GGUF's metadata, with its BOS and EOS texts.
-fn chat_template(g: &aie_gguf::Gguf) -> Result<Arc<chat::Template>, String> {
-    let source = g
-        .get_str("tokenizer.chat_template")
-        .ok_or("the model has no chat template")?;
+/// A chat template from a GGUF's metadata, with its BOS and EOS texts: the
+/// default (`tokenizer.chat_template`), or a named variant
+/// (`tokenizer.chat_template.NAME`).
+fn chat_template(g: &aie_gguf::Gguf, variant: Option<&str>) -> Result<Arc<chat::Template>, String> {
+    let key = match variant {
+        Some(name) => format!("tokenizer.chat_template.{name}"),
+        None => "tokenizer.chat_template".to_string(),
+    };
+    let source = g.get_str(&key).ok_or("the model has no chat template")?;
     let tokens = g
         .get("tokenizer.ggml.tokens")
         .and_then(|v| v.as_array())
@@ -437,7 +445,8 @@ fn load(cfg: &Config) -> Result<Loaded, String> {
         topo,
         threads,
         host_alloc,
-        template: chat_template(&gguf),
+        template: chat_template(&gguf, None),
+        tool_template: chat_template(&gguf, Some("tool_use")).ok(),
     })
 }
 
@@ -530,7 +539,12 @@ impl Worker for Service {
             Some(Input::ChatJson(j)) => {
                 let v: serde_json::Value = serde_json::from_str(&j)
                     .map_err(|e| Status::invalid_argument(format!("chat request: {e}")))?;
-                let t = self.0.template.clone().map_err(Status::invalid_argument)?;
+                let offers_tools = v["tools"].as_array().is_some_and(|t| !t.is_empty())
+                    && v["tool_choice"] != "none";
+                let t = match &self.0.tool_template {
+                    Some(t) if offers_tools => t.clone(),
+                    _ => self.0.template.clone().map_err(Status::invalid_argument)?,
+                };
                 let r = t.render(&v).map_err(Status::invalid_argument)?;
                 chat = Some(ChatStream {
                     parser: chat::Parser::new(&r),

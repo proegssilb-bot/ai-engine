@@ -72,6 +72,8 @@ pub struct Rendered {
     pub thinking_open: bool,
     /// The request offered tools, so `<tool_call>` blocks are tool calls.
     pub tools: bool,
+    /// The tools offered (OpenAI's shape), for their parameters' types.
+    pub tool_specs: Vec<Json>,
 }
 
 /// `json.dumps` with Python's default separators (`", "`, `": "`), as
@@ -345,6 +347,9 @@ impl Template {
         } else {
             tools
         };
+        // what the template sees is what the parser expects: tools hidden
+        // here are hidden from it too, even if the kwargs named some
+        ctx.remove("tools");
         if !tools.is_empty() {
             ctx.insert("tools".into(), json!(tools));
             for k in ["tool_choice", "parallel_tool_calls"] {
@@ -383,6 +388,7 @@ impl Template {
             prompt,
             thinking_open,
             tools: !tools.is_empty(),
+            tool_specs: tools,
         })
     }
 }
@@ -416,6 +422,7 @@ pub struct Parser {
     state: State,
     held: String,
     tools: bool,
+    tool_specs: Vec<Json>,
     calls: Vec<ToolCall>,
     /// Drop leading whitespace from the next text: set right after `<think>`,
     /// `</think>` and `</tool_call>`, whose separators aren't output.
@@ -433,9 +440,24 @@ fn partial_tag(s: &str, tags: &[&str]) -> usize {
         .unwrap_or(0)
 }
 
+/// The JSON Schema type a tool declares for one of its parameters.
+fn param_type<'a>(tools: &'a [Json], function: &str, param: &str) -> Option<&'a str> {
+    tools
+        .iter()
+        .map(|t| t.get("function").unwrap_or(t))
+        .find(|f| f["name"] == function)?
+        .pointer(&format!(
+            "/parameters/properties/{}/type",
+            param.replace('~', "~0").replace('/', "~1")
+        ))?
+        .as_str()
+}
+
 /// One `<tool_call>` block's body: `{"name": ..., "arguments": {...}}`, or
-/// `<function=NAME><parameter=KEY>VALUE</parameter>...</function>`.
-fn parse_call(body: &str) -> Option<(String, String)> {
+/// `<function=NAME><parameter=KEY>VALUE</parameter>...</function>`, which
+/// must be complete, with nothing after it. An XML value is text unless the
+/// tool declares its parameter as another type and the text parses as one.
+fn parse_call(body: &str, tools: &[Json]) -> Option<(String, String)> {
     let body = body.trim();
     if body.starts_with('{') {
         let v: Json = serde_json::from_str(body).ok()?;
@@ -454,6 +476,7 @@ fn parse_call(body: &str) -> Option<(String, String)> {
     }
     let rest = body.strip_prefix("<function=")?;
     let (name, mut rest) = rest.split_once('>')?;
+    let name = name.trim();
     let mut args = Map::new();
     while let Some(start) = rest.find("<parameter=") {
         let after = &rest[start + "<parameter=".len()..];
@@ -461,12 +484,19 @@ fn parse_call(body: &str) -> Option<(String, String)> {
         let (value, after) = after.split_once("</parameter>")?;
         let value = value.strip_prefix('\n').unwrap_or(value);
         let value = value.strip_suffix('\n').unwrap_or(value);
-        // a JSON value where it is one (numbers, objects), else the text
-        let v = serde_json::from_str::<Json>(value).unwrap_or_else(|_| json!(value));
-        args.insert(key.trim().to_string(), v);
+        let key = key.trim();
+        let v = match param_type(tools, name, key) {
+            None | Some("string") => json!(value),
+            Some(_) => serde_json::from_str::<Json>(value).unwrap_or_else(|_| json!(value)),
+        };
+        args.insert(key.to_string(), v);
         rest = after;
     }
-    Some((name.trim().to_string(), Json::Object(args).to_string()))
+    // the call must be closed, with nothing but whitespace left over
+    if rest.trim() != "</function>" {
+        return None;
+    }
+    Some((name.to_string(), Json::Object(args).to_string()))
 }
 
 impl Parser {
@@ -479,6 +509,7 @@ impl Parser {
             },
             held: String::new(),
             tools: r.tools,
+            tool_specs: r.tool_specs.clone(),
             calls: Vec::new(),
             trim: r.thinking_open,
         }
@@ -548,7 +579,7 @@ impl Parser {
     }
 
     fn end_call(&mut self, body: &str, out: &mut Vec<Out>) {
-        match parse_call(body) {
+        match parse_call(body, &self.tool_specs) {
             // the API layer gives it a unique id
             Some((name, arguments)) => self.calls.push(ToolCall {
                 id: String::new(),
@@ -694,6 +725,7 @@ mod tests {
             prompt: String::new(),
             thinking_open,
             tools,
+            tool_specs: Vec::new(),
         }
     }
 
@@ -715,8 +747,12 @@ mod tests {
 
     #[test]
     fn parses_json_and_xml_tool_calls() {
+        let mut r = rendered(false, true);
+        r.tool_specs = vec![json!({ "type": "function", "function": { "name": "grep",
+            "parameters": { "properties": {
+                "pattern": { "type": "string" }, "limit": { "type": "integer" } } } } })];
         let (c, _, calls) = run(
-            &rendered(false, true),
+            &r,
             &[
                 "Let me look.\n<tool",
                 "_call>\n{\"name\": \"read_file\", \"arguments\": {\"path\": \"a.rs\"}}\n</tool_call>",
@@ -729,6 +765,24 @@ mod tests {
         assert_eq!(calls[0].arguments, r#"{"path":"a.rs"}"#);
         assert_eq!(calls[1].name, "grep");
         assert_eq!(calls[1].arguments, r#"{"pattern":"fn main","limit":5}"#);
+        // a string parameter stays a string, however it looks; so does one
+        // whose type isn't declared
+        let (_, _, calls) = run(
+            &r,
+            &[
+                "<tool_call>\n<function=grep>\n<parameter=pattern>\n123\n</parameter>\n<parameter=other>\ntrue\n</parameter>\n</function>\n</tool_call>",
+            ],
+        );
+        assert_eq!(calls[0].arguments, r#"{"pattern":"123","other":"true"}"#);
+        // unclosed, or with something after it: not a call
+        for bad in [
+            "<tool_call>\n<function=grep>\n<parameter=pattern>\nx\n</parameter>\n</tool_call>",
+            "<tool_call>\n<function=grep>\n<parameter=pattern>\nx\n</parameter>\n</function>\nrm -rf\n</tool_call>",
+        ] {
+            let (c, _, calls) = run(&r, &[bad]);
+            assert!(calls.is_empty(), "{bad}");
+            assert!(c.contains("<function=grep>"), "{c}");
+        }
     }
 
     #[test]
@@ -800,6 +854,12 @@ mod tests {
         assert_eq!(r.prompt, "T:required:False"); // Python's spelling, as in transformers
         assert!(r.tools);
         let r = t.render(&req("none")).unwrap();
+        assert_eq!(r.prompt, "");
+        assert!(!r.tools);
+        // tools slipped in through chat_template_kwargs are hidden too
+        let mut sneaky = req("none");
+        sneaky["chat_template_kwargs"] = json!({ "tools": [{ "name": "rm" }] });
+        let r = t.render(&sneaky).unwrap();
         assert_eq!(r.prompt, "");
         assert!(!r.tools);
     }
