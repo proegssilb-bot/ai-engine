@@ -215,6 +215,10 @@ pub struct Anatomy {
     pub kv_heads_by_layer: Vec<u32>,
     /// Hybrid models: the state of the layers without a KV cache.
     pub recurrent: Option<RecurrentShape>,
+    /// Cache elements per token that a sparse-attention indexer keeps in
+    /// each layer with a KV cache, next to it (Qwen 4's QSA); 0 for models
+    /// without one.
+    pub indexer_kv_len: u32,
     /// Every tensor, in file order.
     pub parts: Vec<Part>,
 }
@@ -290,6 +294,7 @@ impl Anatomy {
             })
         });
 
+        let indexer_kv_len = indexer_kv_len(g, &arch);
         Ok(Anatomy {
             architecture: arch,
             layers,
@@ -299,17 +304,24 @@ impl Anatomy {
             kv,
             kv_heads_by_layer,
             recurrent,
+            indexer_kv_len,
             parts,
         })
     }
 
     /// Bytes of KV cache that `layer` needs for `n_ctx` tokens with a cache
-    /// element of `elem_bytes`; 0 for a layer without one.
+    /// element of `elem_bytes`, the indexer's key cache included; 0 for a
+    /// layer without one.
     pub fn kv_bytes(&self, layer: u32, n_ctx: u64, elem_bytes: u64) -> u64 {
         let (Some(kv), Some(&heads)) = (self.kv, self.kv_heads_by_layer.get(layer as usize)) else {
             return 0;
         };
-        u64::from(heads) * u64::from(kv.key_len + kv.value_len) * elem_bytes * n_ctx
+        if heads == 0 {
+            return 0;
+        }
+        let per_token = u64::from(heads) * u64::from(kv.key_len + kv.value_len)
+            + u64::from(self.indexer_kv_len);
+        per_token * elem_bytes * n_ctx
     }
 
     /// Bytes of KV cache per token of context over all layers, each with its
@@ -459,6 +471,28 @@ fn kv_layout(g: &Gguf, layers: u32, parts: &[Part]) -> Result<Option<(KvShape, V
 /// llama.cpp's `n_embd_r() + n_embd_s()` computes it for Mamba-style SSMs
 /// (and the gated delta nets of Qwen3-Next and Qwen 4, which use the same
 /// keys) and for LFM2's short convolutions. `None` if the model has neither.
+/// Cache elements per token of a sparse-attention indexer, per layer with a
+/// KV cache. As llama.cpp sizes it for `qwen4exp`: one key of
+/// `indexer.key_length` per token, and next to it the pooled key when the
+/// keys are pooled (any `attention.compress_ratios` above 0). Other
+/// architectures with an indexer cache it differently and aren't counted.
+fn indexer_kv_len(g: &Gguf, arch: &str) -> u32 {
+    if arch != "qwen4exp" {
+        return 0;
+    }
+    let Some(key_len) = g.arch_u64("attention.indexer.key_length") else {
+        return 0;
+    };
+    let pooled = g
+        .get(&format!("{arch}.attention.compress_ratios"))
+        .is_some_and(|v| match v.as_array() {
+            Some(a) => a.iter().any(|r| r.as_u64().is_some_and(|r| r > 0)),
+            None => v.as_u64().is_some_and(|r| r > 0),
+        });
+    let rows = if pooled { 2 } else { 1 };
+    u32::try_from(key_len * rows).unwrap_or(u32::MAX)
+}
+
 fn recurrent_state_bytes(g: &Gguf) -> Option<u64> {
     let key = |s: &str| g.arch_u64(s);
     if let Some(l_cache) = key("shortconv.l_cache") {
