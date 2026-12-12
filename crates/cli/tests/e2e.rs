@@ -104,6 +104,60 @@ async fn serve_load_chat_place() {
     assert_eq!(v["choices"][0]["finish_reason"], "length");
     assert_eq!(v["usage"]["completion_tokens"], 5);
 
+    // A prompt longer than the context (2048) is the client's error, with
+    // OpenAI's code, and is refused before a stream starts (issue #13).
+    let long = "hello ".repeat(3000);
+    let overflow = json!({ "model": MODEL, "messages": [{ "role": "user", "content": long }] });
+    let (code, v) = post(&c, &base, "/v1/chat/completions", overflow.clone()).await;
+    assert_eq!(code, 400, "{v}");
+    assert_eq!(v["error"]["type"], "invalid_request_error", "{v}");
+    assert_eq!(v["error"]["code"], "context_length_exceeded", "{v}");
+    let mut streaming = overflow;
+    streaming["stream"] = json!(true);
+    let (code, v) = post(&c, &base, "/v1/chat/completions", streaming).await;
+    assert_eq!(code, 400, "{v}");
+    assert_eq!(v["error"]["code"], "context_length_exceeded", "{v}");
+    let (code, v) = post(
+        &c,
+        &base,
+        "/api/generate",
+        json!({ "model": MODEL, "prompt": long, "stream": false }),
+    )
+    .await;
+    assert_eq!(code, 400, "{v}");
+    assert!(
+        v["error"].as_str().unwrap().contains("context is 2048"),
+        "{v}"
+    );
+    // keep_alive 0 still unloads the model when the request is refused.
+    let (code, _) = post(
+        &c,
+        &base,
+        "/api/generate",
+        json!({ "model": MODEL, "prompt": long, "stream": false, "keep_alive": 0 }),
+    )
+    .await;
+    assert_eq!(code, 400);
+    // Unloaded before the answer, not later by the 5-second idle reaper.
+    let ps: Value = c
+        .get(format!("{base}/api/ps"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        ps["models"],
+        json!([]),
+        "keep_alive 0 left the model loaded after a refused request"
+    );
+    // Load it again for the placement checks below.
+    let (code, v) = post(&c, &base, "/v1/chat/completions", json!({
+        "model": MODEL, "messages": [{ "role": "user", "content": "Hi /no_think" }], "max_tokens": 1
+    })).await;
+    assert_eq!(code, 200, "{v}");
+
     // placement: auto, verified
     let p: Value = c
         .get(format!("{base}/api/aie/placement?model={MODEL}"))
