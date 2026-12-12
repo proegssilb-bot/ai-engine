@@ -36,7 +36,7 @@ buffer-type code takes down one model, not the control plane (D3).
 | Component | Job | Notes |
 |---|---|---|
 | **API server** | OpenAI-compatible HTTP API, the UI's API, serves the web UI | Streaming responses |
-| **Request router** | Sends requests to the right worker, loads the model first if needed, queues | MVP: one request at a time per model. Temporary; the worker protocol must allow several in flight |
+| **Request router** | Sends requests to the right worker, loads the model first if needed, queues | MVP: one request at a time per worker; a placement can ask for several copies of a model, and requests go to an idle one (#17). Temporary; the worker protocol must allow several in flight |
 | **Lifecycle manager** | Starts, stops and restarts workers; keep-alive; frees memory for a new model | Placement changes mean a reload |
 | **Model store** | Downloads, lists, removes models; one store directory per disk. Sources: Hugging Face shorthand, OCI registries, local files | Content-addressed blobs, as in OCI. Where a file sits *is* its disk tier |
 | **Hardware inventory** | GPUs (memory, PCIe link), RAM per NUMA node, disks; refreshed live for the UI | NVML or ggml device API; sysfs for NUMA |

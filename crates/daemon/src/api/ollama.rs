@@ -453,6 +453,8 @@ pub async fn ps(st: State) -> Json<Value> {
             "details": details(&w.model_path),
             "expires_at": w.expires_at().map(rfc3339).unwrap_or_else(|| "9999-12-31T23:59:59Z".into()),
             "context_length": w.n_ctx,
+            // which copy, when the placement serves several (#17)
+            "copy": w.copy,
         }));
     }
     Json(json!({ "models": list }))

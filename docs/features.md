@@ -50,6 +50,7 @@ Draft: stages marked **?** are open questions, not decisions.
 | Load on first request, unload after idle (keep-alive) | MVP |
 | One request at a time per model; others queue. An MVP-only shortcut: nothing else may depend on it | MVP |
 | Several requests at once per model | v1 |
+| Several copies of a model, each its own worker, optionally one per GPU (`copies` in the placement). Requests go to an idle copy; extra copies load on demand when they fit, at most 16, all with the same placement. GPU numbers are the daemon's own, i.e. counted inside its `CUDA_VISIBLE_DEVICES` if set (#17) | MVP |
 | Speech-to-text model (whisper.cpp), OpenAI-compatible transcription endpoint | v1 **?** |
 | ollama-compatible API, so existing ollama clients work unchanged | MVP |
 | Embeddings endpoint | v1 |
