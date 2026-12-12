@@ -1,6 +1,6 @@
 //! OpenAI-compatible API: /v1/models, /v1/chat/completions, /v1/completions.
 
-use super::{Body, State, content_text, default_sampling, stop_list};
+use super::{Body, State, content_text, stop_list};
 use crate::{ApiError, GenOptions};
 use aie_proto::worker::done::Reason;
 use aie_proto::worker::generate_event::Event;
@@ -70,23 +70,33 @@ pub struct Req {
     max_completion_tokens: Option<u32>,
     temperature: Option<f32>,
     top_p: Option<f32>,
+    /// Not OpenAI's, but sent by clients that know llama.cpp's server.
+    top_k: Option<i32>,
+    min_p: Option<f32>,
     seed: Option<i64>,
     stop: Option<Value>,
+    /// Choices to return; only 1 is supported.
+    n: Option<u32>,
+}
+
+/// One choice per request: say so rather than quietly return one of `n`.
+fn check_n(r: &Req) -> Result<(), ApiError> {
+    match r.n {
+        None | Some(1) => Ok(()),
+        Some(n) => Err(ApiError::bad_request(format!(
+            "n = {n} isn't supported; only one choice per request (n = 1)"
+        ))),
+    }
 }
 
 fn options(d: &crate::Daemon, r: &Req) -> GenOptions {
-    let mut s = default_sampling();
-    if let Some(t) = r.temperature {
-        s.temperature = t;
-    }
-    if let Some(p) = r.top_p {
-        s.top_p = p;
-    }
-    if let Some(v) = r.seed
-        && v >= 0
-    {
-        s.seed = v as u32;
-    }
+    let s = crate::sampling::Requested {
+        temperature: r.temperature,
+        top_k: r.top_k,
+        top_p: r.top_p,
+        min_p: r.min_p,
+        seed: r.seed.and_then(|v| u32::try_from(v).ok()),
+    };
     GenOptions {
         sampling: s,
         max_tokens: r.max_completion_tokens.or(r.max_tokens).unwrap_or(0),
@@ -114,6 +124,9 @@ pub async fn chat(st: State, Body(r): Body<Req>) -> Response {
     if messages.is_empty() {
         return err(ApiError::bad_request("messages is empty"));
     }
+    if let Err(e) = check_n(&r) {
+        return err(e);
+    }
     let o = options(&st.0, &r);
     respond(
         st,
@@ -134,6 +147,9 @@ pub async fn completions(st: State, Body(r): Body<Req>) -> Response {
         }
         _ => return err(ApiError::bad_request("prompt must be a string")),
     };
+    if let Err(e) = check_n(&r) {
+        return err(e);
+    }
     let o = options(&st.0, &r);
     respond(st, r.model, Input::Prompt(prompt), o, r.stream, false).await
 }

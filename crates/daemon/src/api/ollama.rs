@@ -1,7 +1,7 @@
 //! ollama-compatible API, so existing ollama clients work unchanged
 //! (features.md). Shapes follow ollama's docs/api.md.
 
-use super::{Body, State, content_text, default_sampling};
+use super::{Body, State, content_text};
 use crate::{ApiError, GenOptions, rfc3339};
 use aie_proto::worker::done::Reason;
 use aie_proto::worker::generate_event::Event;
@@ -57,24 +57,13 @@ fn gen_options(
     ka: &Option<Value>,
 ) -> Result<GenOptions, ApiError> {
     let o = o.unwrap_or_default();
-    let mut s = default_sampling();
-    if let Some(v) = o.temperature {
-        s.temperature = v;
-    }
-    if let Some(v) = o.top_k {
-        s.top_k = v;
-    }
-    if let Some(v) = o.top_p {
-        s.top_p = v;
-    }
-    if let Some(v) = o.min_p {
-        s.min_p = v;
-    }
-    if let Some(v) = o.seed
-        && v >= 0
-    {
-        s.seed = v as u32;
-    }
+    let s = crate::sampling::Requested {
+        temperature: o.temperature,
+        top_k: o.top_k,
+        top_p: o.top_p,
+        min_p: o.min_p,
+        seed: o.seed.and_then(|v| u32::try_from(v).ok()),
+    };
     Ok(GenOptions {
         sampling: s,
         max_tokens: o
@@ -347,13 +336,14 @@ pub async fn show(st: State, Body(r): Body<ModelReq>) -> Result<Json<Value>, Api
         };
         info.insert(k.clone(), jv);
     }
+    let parameters = st.0.defaults.get(&res).ollama_text();
     let template = g
         .get_str("tokenizer.chat_template")
         .unwrap_or("")
         .to_string();
     Ok(Json(json!({
         "modelfile": "",
-        "parameters": "",
+        "parameters": parameters,
         "template": template,
         "details": details(&res.path),
         "model_info": info,

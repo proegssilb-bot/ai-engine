@@ -104,6 +104,20 @@ async fn serve_load_chat_place() {
     assert_eq!(v["choices"][0]["finish_reason"], "length");
     assert_eq!(v["usage"]["completion_tokens"], 5);
 
+    // more than one choice isn't supported: say so instead of returning one
+    let (code, v) = post(
+        &c,
+        &base,
+        "/v1/chat/completions",
+        json!({ "model": MODEL, "n": 2, "messages": [{ "role": "user", "content": "Hi" }] }),
+    )
+    .await;
+    assert_eq!(code, 400, "{v}");
+    assert!(
+        v["error"]["message"].as_str().unwrap().contains("n = 2"),
+        "{v}"
+    );
+
     // placement: auto, verified
     let p: Value = c
         .get(format!("{base}/api/aie/placement?model={MODEL}"))

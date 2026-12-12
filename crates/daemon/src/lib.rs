@@ -9,13 +9,14 @@ pub mod api;
 pub mod apply;
 pub mod config;
 pub mod memory;
+pub mod sampling;
 pub mod stores;
 pub mod workers;
 
 pub use config::Config;
 
 use aie_plan::Intent;
-use aie_proto::worker::{GenerateEvent, GenerateRequest, Sampling, generate_request::Input};
+use aie_proto::worker::{GenerateEvent, GenerateRequest, generate_request::Input};
 use aie_store::ModelRef;
 use aie_worker::Placement;
 use futures_util::{Stream, StreamExt};
@@ -34,6 +35,8 @@ pub struct Daemon {
     pub memory: memory::Sampler,
     /// One pull at a time (the store serialises per blob).
     pub pulling: tokio::sync::Mutex<()>,
+    /// Each model's own sampling defaults.
+    pub defaults: sampling::Cache,
 }
 
 /// An API error: HTTP status and message.
@@ -63,7 +66,8 @@ pub struct Resolved {
 
 /// How a request wants to generate.
 pub struct GenOptions {
-    pub sampling: Sampling,
+    /// What the request set; the rest comes from the model ([`sampling`]).
+    pub sampling: sampling::Requested,
     pub max_tokens: u32,
     pub stop: Vec<String>,
     pub n_ctx: Option<u32>,
@@ -83,6 +87,7 @@ impl Daemon {
             stores,
             hub,
             pulling: tokio::sync::Mutex::new(()),
+            defaults: Default::default(),
         }))
     }
 
@@ -253,6 +258,13 @@ impl Daemon {
         ApiError,
     > {
         let r = self.resolve(model)?;
+        let defaults = self.defaults.get(&r);
+        let sampling = defaults.apply(&o.sampling);
+        let stop = if o.stop.is_empty() {
+            defaults.stop()
+        } else {
+            o.stop
+        };
         let spec = self.load_spec(&r, o.n_ctx)?;
         let lease = self
             .workers
@@ -262,9 +274,9 @@ impl Daemon {
         let mut client = lease.client();
         let req = GenerateRequest {
             input: Some(input),
-            sampling: Some(o.sampling),
+            sampling: Some(sampling),
             max_tokens: o.max_tokens,
-            stop: o.stop,
+            stop,
         };
         let stream = client
             .generate(req)

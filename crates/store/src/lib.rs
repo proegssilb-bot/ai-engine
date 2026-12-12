@@ -176,6 +176,10 @@ pub struct Manifest {
     pub files: Vec<FileEntry>,
     /// Seconds since the epoch.
     pub pulled_at: u64,
+    /// The model's default options from its registry (ollama's params
+    /// layer), such as `temperature` and `top_k`. Empty when it has none.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub params: std::collections::BTreeMap<String, serde_json::Value>,
 }
 
 impl Manifest {
@@ -282,6 +286,7 @@ impl Store {
                 revision,
             },
             files: entries,
+            params: Default::default(),
             pulled_at: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs())
@@ -297,7 +302,15 @@ impl Store {
         progress: &mut (dyn FnMut(Progress) + Send),
     ) -> Result<Model, Error> {
         let client = oci::Client::for_registry(&r.registry)?;
-        let (digest, layers) = client.resolve(r).await?;
+        let (digest, layers, params) = client.resolve_with_params(r).await?;
+        // Small and optional: a bad params layer doesn't stop the pull.
+        let params = match &params {
+            Some(l) => client.params(r, l).await.unwrap_or_else(|e| {
+                eprintln!("{r}: ignoring the params layer: {e}");
+                Default::default()
+            }),
+            None => Default::default(),
+        };
         let mut entries = Vec::new();
         for l in &layers {
             let url = client.blob_url(r, &format!("sha256:{}", l.sha256));
@@ -326,6 +339,7 @@ impl Store {
                 digest,
             },
             files: entries,
+            params,
             pulled_at: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs())

@@ -397,6 +397,8 @@ mod oci {
 #[tokio::test]
 async fn pulls_a_split_model_from_an_oci_registry_with_token_auth() {
     let (a, b, cfg) = (vec![5u8; 700], vec![6u8; 300], b"{}".to_vec());
+    // the model's default options (#15)
+    let params: &[u8] = br#"{"temperature":1,"top_k":20,"top_p":0.95}"#;
     let layer = |d: &[u8], media: &str, title: &str| {
         serde_json::json!({ "mediaType": media, "digest": format!("sha256:{}", sha256(d)), "size": d.len(),
             "annotations": { "org.opencontainers.image.title": title } })
@@ -409,6 +411,7 @@ async fn pulls_a_split_model_from_an_oci_registry_with_token_auth() {
         "layers": [
             layer(&b, "application/vnd.aie.model.gguf", "q-00002-of-00002.gguf"),
             layer(b"template", "application/vnd.ollama.image.template", "template"),
+            layer(params, "application/vnd.ollama.image.params", "params"),
             layer(&a, "application/vnd.aie.model.gguf", "q-00001-of-00002.gguf"),
         ]
     });
@@ -418,6 +421,7 @@ async fn pulls_a_split_model_from_an_oci_registry_with_token_auth() {
     };
     reg.blobs.insert(sha256(&a), a.clone());
     reg.blobs.insert(sha256(&b), b.clone());
+    reg.blobs.insert(sha256(params), params.to_vec());
     let addr = oci::serve(reg).await;
 
     let store = tmp_store("oci");
@@ -433,6 +437,20 @@ async fn pulls_a_split_model_from_an_oci_registry_with_token_auth() {
         b
     );
     assert_eq!(model.manifest.name, format!("{addr}/m/q:v1"));
+    assert_eq!(
+        serde_json::to_value(&model.manifest.params).unwrap(),
+        serde_json::json!({ "temperature": 1, "top_k": 20, "top_p": 0.95 })
+    );
+    // kept in the stored manifest
+    assert_eq!(
+        store
+            .get(&ModelRef::Oci(r.clone()))
+            .unwrap()
+            .unwrap()
+            .manifest
+            .params,
+        model.manifest.params
+    );
     assert!(store.get(&ModelRef::Oci(r.clone())).unwrap().is_some());
     assert_eq!(store.list().unwrap().len(), 1);
     assert_eq!(store.remove(&ModelRef::Oci(r)).unwrap(), 1000);

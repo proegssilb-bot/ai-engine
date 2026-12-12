@@ -20,6 +20,11 @@ pub const GGUF_MEDIA_TYPES: &[&str] = &[
     "application/vnd.ollama.image.model",
 ];
 
+/// Media type of ollama's params layer: the model's default options as JSON.
+pub const PARAMS_MEDIA_TYPE: &str = "application/vnd.ollama.image.params";
+/// Bigger than any real params layer (a few hundred bytes); refuse past it.
+const MAX_PARAMS_BYTES: u64 = 64 << 10;
+
 const MANIFEST_ACCEPT: &str = "application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json";
 
 /// `registry/namespace/repo:tag` or `...@sha256:digest`.
@@ -205,6 +210,45 @@ impl Client {
 
     /// Resolve a reference to its manifest digest and GGUF layers.
     pub async fn resolve(&self, r: &OciRef) -> Result<(String, Vec<Layer>), Error> {
+        let (digest, layers, _) = self.resolve_with_params(r).await?;
+        Ok((digest, layers))
+    }
+
+    /// The default options in a model's params layer, if it has one: a JSON
+    /// object, such as `{"temperature":1,"top_k":20}`.
+    pub async fn params(
+        &self,
+        r: &OciRef,
+        layer: &Layer,
+    ) -> Result<std::collections::BTreeMap<String, serde_json::Value>, Error> {
+        if layer.size > MAX_PARAMS_BYTES {
+            return Err(Error::Manifest(format!(
+                "{r}: params layer is {} bytes, more than the {MAX_PARAMS_BYTES} allowed",
+                layer.size
+            )));
+        }
+        let url = self.blob_url(r, &format!("sha256:{}", layer.sha256));
+        let body = crate::hf::check(self.get_authed(&url, "*/*").await?, &url)
+            .await?
+            .bytes()
+            .await?;
+        let actual = crate::hex(&<sha2::Sha256 as sha2::Digest>::digest(&body));
+        if actual != layer.sha256 {
+            return Err(Error::Digest {
+                file: "params".into(),
+                expected: layer.sha256.clone(),
+                actual,
+            });
+        }
+        serde_json::from_slice(&body)
+            .map_err(|e| Error::Manifest(format!("{r}: params layer isn't a JSON object: {e}")))
+    }
+
+    /// [`Client::resolve`], plus the params layer if there is one.
+    pub async fn resolve_with_params(
+        &self,
+        r: &OciRef,
+    ) -> Result<(String, Vec<Layer>, Option<Layer>), Error> {
         let url = format!(
             "{}://{}/v2/{}/manifests/{}",
             self.scheme, r.registry, r.repository, r.reference
@@ -265,7 +309,18 @@ impl Client {
                 })
             })
             .collect::<Result<Vec<_>, Error>>()?;
-        Ok((digest, layers))
+        let params = m
+            .layers
+            .iter()
+            .find(|l| l.media_type == PARAMS_MEDIA_TYPE)
+            .and_then(|d| {
+                Some(Layer {
+                    file_name: "params".into(),
+                    sha256: d.digest.strip_prefix("sha256:")?.to_string(),
+                    size: d.size,
+                })
+            });
+        Ok((digest, layers, params))
     }
 }
 
