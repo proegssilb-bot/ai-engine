@@ -253,13 +253,18 @@ pub async fn get_placement(
             "description": w.status.description,
             "n_ctx": w.n_ctx,
             "misplaced": w.status.misplaced,
+            // automatic placement: `plan` is what was measured, so nothing
+            // can be misplaced; `unmeasured` weights keep llama.cpp's
+            // predicted tier
+            "plan_measured": w.status.plan_measured,
+            "unmeasured": w.status.unmeasured,
             "load_ms": w.status.load_ms,
             "warnings": w.status.warnings,
             "measured": serde_json::from_str::<Value>(&w.status.memory_json).unwrap_or(Value::Null),
             "planned": by_sub,
             // weights verify found elsewhere than planned, by subsystem
             "misplaced_detail": match (&plan, &report) {
-                (Some(p), Some(r)) => misplaced_detail(&a, p, r),
+                (Some(p), Some(r)) if !w.status.plan_measured => misplaced_detail(&a, p, r),
                 _ => vec![],
             },
             "expert_cache": expert_cache,

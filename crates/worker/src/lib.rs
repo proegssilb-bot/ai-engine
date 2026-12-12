@@ -162,50 +162,58 @@ fn decide(cfg: &Config, anatomy: &aie_anatomy::Anatomy) -> Result<(Plan, Setting
     }
 }
 
-/// The plan as measured: each weight on the tier the load check found it on,
-/// and each layer at home where its attention and norm weights are.
+/// The plan as measured, for automatic placement, where nothing was asked
+/// for and so what happened is the plan: each weight on the tier the load
+/// check found it on, and each layer at home on the GPU holding most of its
+/// attention and norm bytes (else in RAM). Also returns how many weights keep
+/// their predicted tier because the check never read them or found them in
+/// a buffer outside the planner's tiers (`CPU_REPACK`, say).
 ///
-/// For automatic placement only, where nothing was asked for, so what
-/// happened is the plan. Host memory there is always the model file's
-/// mapping (llama.cpp's fit never asks for the RAM tier's pinned buffer), so
-/// a weight seen only through a run-time copy is on the disk tier. A weight
-/// in some other buffer (`CPU_REPACK`, say) or never read keeps its predicted
-/// tier, and still counts as misplaced if it was seen somewhere else.
-fn measured_plan(mut plan: Plan, report: &verify::Report, anatomy: &aie_anatomy::Anatomy) -> Plan {
+/// Host memory here is always the model file's mapping (llama.cpp's fit
+/// never asks for the RAM tier's pinned buffer), so a weight seen only
+/// through a run-time copy is on the disk tier.
+fn measured_plan(
+    mut plan: Plan,
+    report: &verify::Report,
+    anatomy: &aie_anatomy::Anatomy,
+) -> (Plan, u32) {
     use aie_anatomy::Subsystem;
     use aie_plan::Tier;
+    use std::collections::BTreeMap;
     use verify::Where;
-    for (name, w) in &report.weights {
-        let tier = match w {
-            Where::Tier(t) => *t,
-            Where::HostViaCopy => Tier::Disk,
-            Where::Buffer(_) => continue,
+    let mut unmeasured = 0;
+    for p in &anatomy.parts {
+        let tier = match report.weights.get(&p.name) {
+            Some(Where::Tier(t)) => *t,
+            Some(Where::HostViaCopy) => Tier::Disk,
+            Some(Where::Buffer(_)) | None => {
+                unmeasured += 1;
+                continue;
+            }
         };
-        plan.tensors.insert(name.clone(), tier);
+        plan.tensors.insert(p.name.clone(), tier);
     }
     for (layer, home) in plan.layer_home.iter_mut().enumerate() {
-        let found = anatomy
-            .parts
-            .iter()
-            .filter(|p| p.layer == Some(layer as u32))
-            .filter(|p| {
-                matches!(
-                    p.subsystem,
-                    Subsystem::Attention | Subsystem::Norms | Subsystem::Other
-                )
-            })
-            .filter_map(|p| match report.weights.get(&p.name)? {
-                Where::Tier(Tier::Gpu(g)) => Some(Tier::Gpu(*g)),
-                Where::Tier(_) | Where::HostViaCopy => Some(Tier::Ram),
-                Where::Buffer(_) => None,
-            })
-            // a GPU wins: the layer's KV cache and compute are there
-            .max_by_key(|t| matches!(t, Tier::Gpu(_)));
-        if let Some(t) = found {
+        // bytes of the layer's attention and norm weights per place: where
+        // its KV cache and compute go with it
+        let mut bytes: BTreeMap<Tier, u64> = BTreeMap::new();
+        for p in anatomy.parts.iter().filter(|p| {
+            p.layer == Some(layer as u32)
+                && matches!(p.subsystem, Subsystem::Attention | Subsystem::Norms)
+        }) {
+            let at = match report.weights.get(&p.name) {
+                Some(Where::Tier(Tier::Gpu(g))) => Tier::Gpu(*g),
+                Some(Where::Tier(_) | Where::HostViaCopy) => Tier::Ram,
+                Some(Where::Buffer(_)) | None => continue,
+            };
+            *bytes.entry(at).or_default() += p.bytes;
+        }
+        // most bytes wins; on a tie the first in Tier order (lowest GPU)
+        if let Some((t, _)) = bytes.into_iter().rev().max_by_key(|(_, b)| *b) {
             *home = t;
         }
     }
-    plan
+    (plan, unmeasured)
 }
 
 struct Loaded {
@@ -374,12 +382,18 @@ fn load(cfg: &Config) -> Result<Loaded, String> {
     )
     .map_err(|e| e.to_string())?;
     // Automatic placement predicted the plan from llama.cpp's fit before
-    // loading; record what the load actually did instead (#14).
-    let plan = match cfg.placement {
-        Placement::Auto { .. } => measured_plan(plan, &report, &anatomy),
-        _ => plan,
+    // loading; record what the load did instead (#14). There's no plan to
+    // be misplaced against then.
+    let (plan, misplaced, plan_measured, unmeasured) = match cfg.placement {
+        Placement::Auto { .. } => {
+            let (measured, unmeasured) = measured_plan(plan, &report, &anatomy);
+            (measured, 0, true, unmeasured)
+        }
+        _ => {
+            let misplaced = report.compare(&plan).len() as u32;
+            (plan, misplaced, false, 0)
+        }
     };
-    let misplaced = report.compare(&plan).len() as u32;
     let placement_json = serde_json::to_string(&report).map_err(|e| e.to_string())?;
     let plan_json = serde_json::to_string(&plan).map_err(|e| e.to_string())?;
 
@@ -435,6 +449,8 @@ fn load(cfg: &Config) -> Result<Loaded, String> {
         disk_tier_bytes,
         warnings,
         memory_json,
+        plan_measured,
+        unmeasured,
         ..Default::default()
     };
     Ok(Loaded {
@@ -658,13 +674,13 @@ mod tests {
     use aie_plan::Tier;
     use verify::{Report, Where};
 
-    fn part(name: &str, subsystem: Subsystem, layer: Option<u32>) -> Part {
+    fn part(name: &str, subsystem: Subsystem, layer: Option<u32>, bytes: u64) -> Part {
         Part {
             name: name.into(),
             subsystem,
             layer,
             ty: aie_gguf::GgmlType::F32,
-            bytes: 1,
+            bytes,
         }
     }
 
@@ -678,13 +694,15 @@ mod tests {
             moe: None,
             kv: None,
             parts: vec![
-                part("token_embd", Subsystem::Embeddings, None),
-                part("blk.0.attn_q", Subsystem::Attention, Some(0)),
-                part("blk.0.ffn_up", Subsystem::DenseFfn, Some(0)),
-                part("blk.1.attn_norm", Subsystem::Norms, Some(1)),
-                part("blk.1.ffn_up_exps", Subsystem::RoutedExperts, Some(1)),
-                part("blk.2.attn_q", Subsystem::Attention, Some(2)),
-                part("output", Subsystem::OutputHead, None),
+                part("token_embd", Subsystem::Embeddings, None, 10),
+                part("blk.0.attn_q", Subsystem::Attention, Some(0), 10),
+                part("blk.0.attn_norm", Subsystem::Norms, Some(0), 1),
+                part("blk.0.ffn_up", Subsystem::DenseFfn, Some(0), 10),
+                part("blk.1.attn_norm", Subsystem::Norms, Some(1), 1),
+                part("blk.1.rope_freqs", Subsystem::Other, Some(1), 10),
+                part("blk.1.ffn_up_exps", Subsystem::RoutedExperts, Some(1), 10),
+                part("blk.2.attn_q", Subsystem::Attention, Some(2), 10),
+                part("output", Subsystem::OutputHead, None, 10),
             ],
         };
         // The prediction: all on disk, every layer in RAM (issue #14, case 1).
@@ -704,26 +722,64 @@ mod tests {
             weights: [
                 ("token_embd", Where::Tier(Tier::Disk)),
                 ("blk.0.attn_q", Where::Tier(Tier::Gpu(0))),
+                // split across GPUs: the layer goes where most bytes are
+                ("blk.0.attn_norm", Where::Tier(Tier::Gpu(1))),
                 ("blk.0.ffn_up", Where::HostViaCopy),
                 ("blk.1.attn_norm", Where::Tier(Tier::Gpu(1))),
+                // not attention or norms: doesn't move the layer
+                ("blk.1.rope_freqs", Where::Tier(Tier::Gpu(0))),
                 ("blk.1.ffn_up_exps", Where::Tier(Tier::Disk)),
                 ("blk.2.attn_q", Where::Buffer("CPU_REPACK".into())),
-                ("output", Where::Tier(Tier::Gpu(1))),
             ]
             .into_iter()
             .map(|(n, w)| (n.to_string(), w))
             .collect(),
+            unseen: vec!["output".into()],
             ..Default::default()
         };
-        let plan = measured_plan(predicted, &report, &a);
+        let (plan, unmeasured) = measured_plan(predicted, &report, &a);
         assert_eq!(plan.tensors["blk.0.attn_q"], Tier::Gpu(0));
         // seen only through a copy: the file mapping, since the fit never pins
         assert_eq!(plan.tensors["blk.0.ffn_up"], Tier::Disk);
-        assert_eq!(plan.tensors["output"], Tier::Gpu(1));
-        // an unknown buffer keeps the prediction, and still shows as misplaced
+        // an unknown buffer and an unread weight keep the prediction, and say so
         assert_eq!(plan.tensors["blk.2.attn_q"], Tier::Disk);
-        assert_eq!(report.compare(&plan).len(), 1);
-        // layer homes follow attention and norms, not the experts
+        assert_eq!(plan.tensors["output"], Tier::Disk);
+        assert_eq!(unmeasured, 2);
+        // layer 2's only measured weight is in an unknown buffer: predicted home
         assert_eq!(plan.layer_home, vec![Tier::Gpu(0), Tier::Gpu(1), Tier::Ram]);
+    }
+
+    #[test]
+    fn a_tie_between_gpus_goes_to_the_lowest() {
+        let a = Anatomy {
+            architecture: "t".into(),
+            layers: 1,
+            embedding_len: None,
+            context_train: None,
+            moe: None,
+            kv: None,
+            parts: vec![
+                part("blk.0.attn_q", Subsystem::Attention, Some(0), 5),
+                part("blk.0.attn_k", Subsystem::Attention, Some(0), 5),
+            ],
+        };
+        let predicted = Plan {
+            layer_home: vec![Tier::Ram],
+            tensors: Default::default(),
+            n_ctx: 1,
+            expert_cache_bytes: 0,
+            allow_repack: false,
+            host_node: None,
+        };
+        let report = Report {
+            weights: [
+                ("blk.0.attn_q".to_string(), Where::Tier(Tier::Gpu(1))),
+                ("blk.0.attn_k".to_string(), Where::Tier(Tier::Gpu(0))),
+            ]
+            .into(),
+            ..Default::default()
+        };
+        let (plan, _) = measured_plan(predicted, &report, &a);
+        assert_eq!(plan.layer_home, vec![Tier::Gpu(0)]);
     }
 }
