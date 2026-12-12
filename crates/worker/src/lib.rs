@@ -265,11 +265,6 @@ pub fn dry_run(cfg: &Config) -> Result<DryRun, String> {
 
 /// Load the model and check its placement. Blocking; run before serving.
 fn load(cfg: &Config) -> Result<Loaded, String> {
-    // Before anything is allocated: how much of each GPU others already hold.
-    let busy_gpus = busy_gpu_warnings(&aie_llama::devices());
-    for w in &busy_gpus {
-        eprintln!("warning: {w}");
-    }
     let gguf = aie_gguf::Gguf::open(&cfg.model).map_err(|e| e.to_string())?;
     let anatomy = aie_anatomy::Anatomy::from_gguf(&gguf).map_err(|e| e.to_string())?;
     // Refuse a socket that doesn't exist before doing anything expensive.
@@ -315,6 +310,13 @@ fn load(cfg: &Config) -> Result<Loaded, String> {
     // llama.cpp's own dry run: the authoritative check before allocating.
     let measured =
         aie_llama::fit::measure(&cfg.model, &opts, &context).map_err(|e| e.to_string())?;
+    // How much of each GPU others hold, sampled as late as it can be: after
+    // planning and the dry run (which free what they used), right before
+    // this worker allocates, so memory taken meanwhile is counted too.
+    let busy_gpus = busy_gpu_warnings(&aie_llama::devices());
+    for w in &busy_gpus {
+        eprintln!("warning: {w}");
+    }
     if matches!(cfg.placement, Placement::Intent { .. }) {
         let short: Vec<String> = measured
             .iter()
