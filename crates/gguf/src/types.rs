@@ -1,7 +1,8 @@
 //! ggml tensor types and their storage sizes.
 //!
 //! Generated from ggml itself (`ggml_type_name`, `ggml_blck_size`,
-//! `ggml_type_size`) at the pinned llama.cpp, `vendor/llama.cpp` @ a956a852c.
+//! `ggml_type_size`) at the pinned llama.cpp, `vendor/llama.cpp` @ a956a852c;
+//! the type enum is unchanged at the current pin, 74e7f4465.
 //! Ids missing here (4, 5, 31-33, 36-38) are retired in ggml. Regenerate when
 //! the llama.cpp pin moves.
 
