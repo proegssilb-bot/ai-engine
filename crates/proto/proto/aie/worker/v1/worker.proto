@@ -57,13 +57,16 @@ message StatusReply {
   // memory and threads really are (aie_worker::numa::HostReport as JSON;
   // measured on each call, cached for two seconds).
   string host_json = 21;
+  // Of prompt_tokens, how many were reused from the cache rather than
+  // decoded (#18); prefill_ns covers only the rest.
+  uint64 cached_tokens = 22;
   // Automatic placement: plan_json is what the load check measured, not a
   // plan, so there's nothing to be misplaced against (misplaced is 0).
-  bool plan_measured = 22;
+  bool plan_measured = 23;
   // With plan_measured: weights whose tier in plan_json is still llama.cpp's
   // predicted one, because the check never read them or found them in a
   // buffer outside the planner's tiers.
-  uint32 unmeasured = 23;
+  uint32 unmeasured = 24;
 }
 
 message ChatMessage {
@@ -111,6 +114,9 @@ message Done {
   uint32 completion_tokens = 3;
   uint64 prefill_ns = 4;
   uint64 decode_ns = 5;
+  // Of prompt_tokens, how many were already in the cache from the previous
+  // request and weren't decoded again (#18).
+  uint32 cached_tokens = 6;
 }
 
 message GenerateEvent {

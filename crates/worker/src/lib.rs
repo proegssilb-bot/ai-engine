@@ -234,7 +234,10 @@ struct Loaded {
 #[derive(Default)]
 struct Stats {
     requests: u64,
+    /// Every prompt token, including those reused from the cache.
     prompt_tokens: u64,
+    /// Of those, reused from the cache (no prefill time spent on them).
+    cached_tokens: u64,
     completion_tokens: u64,
     prefill_ns: u64,
     decode_ns: u64,
@@ -493,6 +496,7 @@ impl Worker for Service {
             let s = self.0.stats.lock().unwrap();
             st.requests = s.requests;
             st.prompt_tokens = s.prompt_tokens;
+            st.cached_tokens = s.cached_tokens;
             st.completion_tokens = s.completion_tokens;
             st.prefill_ns = s.prefill_ns;
             st.decode_ns = s.decode_ns;
@@ -611,6 +615,7 @@ impl Worker for Service {
                     let mut s = loaded2.stats.lock().unwrap();
                     s.requests += 1;
                     s.prompt_tokens += g.prompt_tokens as u64;
+                    s.cached_tokens += g.reused_tokens as u64;
                     s.completion_tokens += g.tokens.len() as u64;
                     s.prefill_ns += g.prefill.as_nanos() as u64;
                     s.decode_ns += g.decode.as_nanos() as u64;
@@ -620,6 +625,7 @@ impl Worker for Service {
                 Ok::<_, aie_llama::Error>(pb::Done {
                     reason: reason as i32,
                     prompt_tokens: g.prompt_tokens as u32,
+                    cached_tokens: g.reused_tokens as u32,
                     completion_tokens: g.tokens.len() as u32,
                     prefill_ns: g.prefill.as_nanos() as u64,
                     decode_ns: g.decode.as_nanos() as u64,
