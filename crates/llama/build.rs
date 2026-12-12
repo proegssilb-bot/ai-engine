@@ -58,6 +58,40 @@ fn apply_vendor_patches(root: &Path, manifest: &Path) {
     }
 }
 
+/// Start the cmake tree afresh when the llama.cpp revision changes.
+///
+/// cargo reruns this script in the same OUT_DIR after a submodule bump, and
+/// cmake then builds incrementally over the old revision's tree. That isn't
+/// reliable across a large upstream jump: a bump to 74e7f4465 linked stale
+/// objects and failed with undefined `ggml_compute_forward_*` symbols. The
+/// revision is recorded next to the tree; when it differs, the tree goes.
+/// Without git (a source tarball) nothing is recorded or removed.
+fn reset_build_on_revision_change(root: &Path, out: &Path) {
+    let Ok(o) = process::Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["rev-parse", "HEAD"])
+        .output()
+    else {
+        return;
+    };
+    if !o.status.success() {
+        return;
+    }
+    let head = String::from_utf8_lossy(&o.stdout).trim().to_string();
+    let stamp = out.join("llama.cpp-revision");
+    if fs::read_to_string(&stamp).is_ok_and(|s| s.trim() == head) {
+        return;
+    }
+    let tree = out.join("build");
+    match fs::remove_dir_all(&tree) {
+        Ok(()) => println!("cargo:warning=llama.cpp is now at {head}; rebuilding it from scratch"),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => panic!("removing the stale llama.cpp build {}: {e}", tree.display()),
+    }
+    fs::write(&stamp, &head).unwrap_or_else(|e| panic!("writing {}: {e}", stamp.display()));
+}
+
 fn main() {
     let manifest = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
     let root = manifest
@@ -77,6 +111,8 @@ fn main() {
     println!("cargo:rerun-if-env-changed=CUDA_ARCHITECTURES");
     println!("cargo:rerun-if-env-changed=AIE_CPU_TARGET");
     let cuda = env::var_os("CARGO_FEATURE_CUDA").is_some();
+
+    reset_build_on_revision_change(&root, &PathBuf::from(env::var("OUT_DIR").unwrap()));
 
     let mut cfg = cmake::Config::new(&root);
     cfg.define("BUILD_SHARED_LIBS", "OFF")
