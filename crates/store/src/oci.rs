@@ -74,6 +74,8 @@ impl OciRef {
             hex.len() == 64 && hex.chars().all(|c| c.is_ascii_hexdigit())
         } else {
             !reference.is_empty()
+                && reference != "."
+                && reference != ".."
                 && reference.len() <= 128
                 && reference
                     .chars()
@@ -340,6 +342,9 @@ mod tests {
             "ghcr.io/O/Upper:t",
             "ghcr.io/o/m:bad tag",
             "ghcr.io/o/m@sha256:zz",
+            // would name the repository's folder, or its parent
+            "ghcr.io/o/m:.",
+            "ghcr.io/o/m:..",
         ] {
             assert!(OciRef::parse(bad).is_none(), "{bad}");
         }
