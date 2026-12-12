@@ -599,7 +599,8 @@ pub async fn machine(st: State) -> Result<Json<Value>, ApiError> {
         let Ok(a) = anatomy(&w.model_path) else {
             continue;
         };
-        let mut memory = serde_json::from_str::<Value>(&w.status.memory_json).unwrap_or(Value::Null);
+        let mut memory =
+            serde_json::from_str::<Value>(&w.status.memory_json).unwrap_or(Value::Null);
         for d in memory.as_array_mut().into_iter().flatten() {
             if d["kind"] == "device"
                 && let Some(n) = d["name"].as_str()
