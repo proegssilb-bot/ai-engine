@@ -347,7 +347,7 @@ async fn serve_load_chat_place() {
     assert_eq!(copies, vec![0, 1], "{ps}");
     // sticky sessions (#18): session b is on copy 1, so the same chat twice
     // reuses all of its prompt but the last token; on copy 0 (session a's)
-    // the cache holds another conversation
+    // the cache holds another conversation of session a's own
     let chat = |key: &str| {
         json!({ "model": MODEL, "max_tokens": 2, "temperature": 0, "prompt_cache_key": key,
                 "messages": [{ "role": "user", "content": "Name three rivers in Europe." }] })
@@ -370,6 +370,22 @@ async fn serve_load_chat_place() {
     assert_eq!(code, 200, "{v}");
     let (prompt, cached) = usage(&v);
     assert!(cached < prompt - 1, "{v}");
+    // whichever copy a new session lands on, the cache there is another
+    // session's, which it may not reuse; without a session nothing is
+    // reused at all
+    let (code, v) = post(&c, &base, "/v1/chat/completions", chat("c")).await;
+    assert_eq!(code, 200, "{v}");
+    assert_eq!(usage(&v).1, 0, "{v}");
+    let mut anonymous = chat("");
+    anonymous
+        .as_object_mut()
+        .unwrap()
+        .remove("prompt_cache_key");
+    for _ in 0..2 {
+        let (code, v) = post(&c, &base, "/v1/chat/completions", anonymous.clone()).await;
+        assert_eq!(code, 200, "{v}");
+        assert_eq!(usage(&v).1, 0, "{v}");
+    }
     // unloading the model stops every copy
     let r = c
         .put(format!("{base}/api/aie/placement"))

@@ -289,6 +289,10 @@ impl Daemon {
             sampling: Some(o.sampling),
             max_tokens: o.max_tokens,
             stop: o.stop,
+            cache_key: o
+                .session
+                .as_deref()
+                .map(|s| self.workers.cache_key(&spec.name, s)),
         };
         let unload_after = o.keep_alive == Some(Duration::ZERO);
         let stream = match client.generate(req).await {

@@ -225,6 +225,13 @@ impl Manager {
         self.lease_for(spec, keep_alive, None).await
     }
 
+    /// A client session's key for `model`, as sent to the worker so that
+    /// only that session's requests reuse each other's cache. Keyed with a
+    /// per-daemon random seed, so no client can pick another's key.
+    pub fn cache_key(&self, model: &str, session: &str) -> u64 {
+        self.session_hash.hash_one((model, session))
+    }
+
     /// [`Manager::lease`] for a client session: it goes back to the copy
     /// that served it last, whose cache most likely holds its conversation
     /// (#18), even if that copy is busy. A new session, or one whose copy
@@ -238,7 +245,7 @@ impl Manager {
         session: Option<&str>,
     ) -> Result<Lease, String> {
         // only a hash is kept, so long session ids cost no memory here
-        let key = session.map(|s| self.session_hash.hash_one((&spec.name, s)));
+        let key = session.map(|s| self.cache_key(&spec.name, s));
         let held = key.and_then(|k| self.sessions.lock().unwrap().get(&k).copied());
         let mut w = match held {
             Some(copy) => self.claim_copy(spec, copy).await,
