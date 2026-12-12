@@ -64,6 +64,13 @@ fn split_keys(g: &Gguf, path: &Path) -> Result<(u64, u64), Error> {
 /// says.
 pub fn open_shards(first: &Path, check_len: bool) -> Result<Vec<Shard>, Error> {
     let open = |p: &Path| {
+        // a FIFO or device would block or never end; only read plain files
+        if !std::fs::metadata(p).map_err(Error::Io)?.is_file() {
+            return Err(Error::Malformed(format!(
+                "{} isn't a regular file",
+                p.display()
+            )));
+        }
         if check_len {
             Gguf::open(p)
         } else {
