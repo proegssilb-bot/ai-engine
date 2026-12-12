@@ -117,6 +117,17 @@ pub fn content_text(v: &serde_json::Value) -> Result<String, ApiError> {
     }
 }
 
+/// The client's session, for either API: the `X-Session-Id` header (#18).
+/// Requests with the same one go to the copy of the model holding their
+/// cache.
+pub fn session_header(h: &axum::http::HeaderMap) -> Option<String> {
+    h.get("x-session-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(String::from)
+}
+
 /// `stop` as a string or a list of strings. `None` when it is absent (or
 /// null), so the model's defaults apply; an explicit `[]` stays empty.
 pub fn stop_list(v: Option<&serde_json::Value>) -> Option<Vec<String>> {
