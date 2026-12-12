@@ -178,7 +178,10 @@ struct Loaded {
 #[derive(Default)]
 struct Stats {
     requests: u64,
+    /// Every prompt token, including those reused from the cache.
     prompt_tokens: u64,
+    /// Of those, reused from the cache (no prefill time spent on them).
+    cached_tokens: u64,
     completion_tokens: u64,
     prefill_ns: u64,
     decode_ns: u64,
@@ -203,6 +206,33 @@ fn load_warnings() -> Vec<String> {
     }
     out.dedup();
     out
+}
+
+/// GPUs with much less free memory than they have, before this worker
+/// allocates anything: other processes, the display or the driver hold it,
+/// and an automatic placement will quietly put more on the host or disk
+/// (issue #12). A GiB is allowed for the CUDA context and other small change.
+/// Integrated GPUs are left out: their memory is the host's RAM, which is
+/// always partly in use, so the warning would be noise. Only GPUs this load
+/// puts something on (`used`, by name) are reported: another GPU being full
+/// is nothing to this model.
+fn busy_gpu_warnings(devices: &[aie_llama::Device], used: &[String]) -> Vec<String> {
+    const SLACK: u64 = 1 << 30;
+    let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
+    devices
+        .iter()
+        .filter(|d| d.is_gpu && d.total > 0 && d.free.saturating_add(SLACK) < d.total)
+        .filter(|d| used.contains(&d.name))
+        .map(|d| {
+            format!(
+                "{}: {:.1} of {:.1} GiB free at load ({:.1} GiB already in use or reserved, by other processes or other models this engine has loaded)",
+                d.name,
+                gib(d.free),
+                gib(d.total),
+                gib(d.total - d.free)
+            )
+        })
+        .collect()
 }
 
 /// What a placement would need, without loading the model: the plan, and
@@ -286,6 +316,19 @@ fn load(cfg: &Config) -> Result<Loaded, String> {
     // llama.cpp's own dry run: the authoritative check before allocating.
     let measured =
         aie_llama::fit::measure(&cfg.model, &opts, &context).map_err(|e| e.to_string())?;
+    // How much of each GPU others hold, sampled as late as it can be: after
+    // planning and the dry run (which free what they used), right before
+    // this worker allocates, so memory taken meanwhile is counted too.
+    // only the GPUs the dry run puts weights, cache or scratch on
+    let used: Vec<String> = measured
+        .iter()
+        .filter(|m| m.kind == "device" && m.model + m.context + m.compute > 0)
+        .map(|m| m.name.clone())
+        .collect();
+    let busy_gpus = busy_gpu_warnings(&aie_llama::devices(), &used);
+    for w in &busy_gpus {
+        eprintln!("warning: {w}");
+    }
     if matches!(cfg.placement, Placement::Intent { .. }) {
         let short: Vec<String> = measured
             .iter()
@@ -337,6 +380,7 @@ fn load(cfg: &Config) -> Result<Loaded, String> {
         .collect();
     let disk_tier_bytes = disk_ranges.iter().map(|r| r.1).sum();
     let mut warnings = load_warnings();
+    warnings.extend(busy_gpus);
 
     let ctx = Context::new(model.clone(), context.clone()).map_err(|e| e.to_string())?;
     // Measure where things landed; on several sockets, say what isn't where promised.
@@ -423,6 +467,7 @@ impl Worker for Service {
             let s = self.0.stats.lock().unwrap();
             st.requests = s.requests;
             st.prompt_tokens = s.prompt_tokens;
+            st.cached_tokens = s.cached_tokens;
             st.completion_tokens = s.completion_tokens;
             st.prefill_ns = s.prefill_ns;
             st.decode_ns = s.decode_ns;
@@ -479,6 +524,12 @@ impl Worker for Service {
         let prompt = model
             .tokenize(&text, true)
             .map_err(|e| Status::invalid_argument(e.to_string()))?;
+        // Refuse an oversized prompt here, before the stream starts, so the
+        // daemon can answer with a client error instead of a stream that
+        // fails (issue #13). Context::generate keeps its own check.
+        if let Some(e) = context_overflow(prompt.len(), self.0.status.n_ctx) {
+            return Err(e);
+        }
         let max = if req.max_tokens == 0 {
             u32::MAX as usize
         } else {
@@ -535,6 +586,7 @@ impl Worker for Service {
                     let mut s = loaded2.stats.lock().unwrap();
                     s.requests += 1;
                     s.prompt_tokens += g.prompt_tokens as u64;
+                    s.cached_tokens += g.reused_tokens as u64;
                     s.completion_tokens += g.tokens.len() as u64;
                     s.prefill_ns += g.prefill.as_nanos() as u64;
                     s.decode_ns += g.decode.as_nanos() as u64;
@@ -544,6 +596,7 @@ impl Worker for Service {
                 Ok::<_, aie_llama::Error>(pb::Done {
                     reason: reason as i32,
                     prompt_tokens: g.prompt_tokens as u32,
+                    cached_tokens: g.reused_tokens as u32,
                     completion_tokens: g.tokens.len() as u32,
                     prefill_ns: g.prefill.as_nanos() as u64,
                     decode_ns: g.decode.as_nanos() as u64,
@@ -563,11 +616,28 @@ impl Worker for Service {
     }
 }
 
+/// `OutOfRange` when a prompt of `prompt_len` tokens leaves no room to
+/// generate in a context of `n_ctx`.
+fn context_overflow(prompt_len: usize, n_ctx: u32) -> Option<Status> {
+    (prompt_len >= n_ctx as usize).then(|| {
+        Status::out_of_range(format!(
+            "prompt is {prompt_len} tokens, context is {n_ctx}; shorten the conversation or load the model with a larger n_ctx"
+        ))
+    })
+}
+
 /// Load, then serve on `socket` until the process is killed.
 pub async fn run(cfg: Config, socket: &Path) -> Result<(), String> {
+    // The worker's stderr is its log file (logs/<model>.log): keep
+    // llama.cpp's load lines there (buffer sizes per device, KV and compute
+    // buffers), not only when a load fails (issue #12).
+    aie_llama::log::set_echo_level(aie_llama::log::Level::Info);
     let loaded = tokio::task::spawn_blocking(move || load(&cfg))
         .await
         .map_err(|e| e.to_string())??;
+    // after the load, only what's worth a look: the log would otherwise grow
+    // with every request's routine lines
+    aie_llama::log::set_echo_level(aie_llama::log::Level::Warn);
     let _ = std::fs::remove_file(socket);
     let listener =
         tokio::net::UnixListener::bind(socket).map_err(|e| format!("{}: {e}", socket.display()))?;
@@ -595,4 +665,53 @@ pub async fn connect(
         }))
         .await?;
     Ok(pb::worker_client::WorkerClient::new(channel))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dev(name: &str, gpu: bool, free_gib: f64, total_gib: f64) -> aie_llama::Device {
+        let b = |g: f64| (g * (1u64 << 30) as f64) as u64;
+        aie_llama::Device {
+            name: name.into(),
+            description: String::new(),
+            free: b(free_gib),
+            total: b(total_gib),
+            is_gpu: gpu,
+            pci_bus_id: None,
+        }
+    }
+
+    #[test]
+    fn warns_about_a_gpu_another_process_holds() {
+        let devices = [
+            dev("CPU", false, 1.0, 64.0),
+            dev("CUDA0", true, 5.7, 31.7),
+            dev("CUDA1", true, 31.2, 31.7),
+            dev("CUDA2", true, 2.0, 31.7),
+        ];
+        let used = ["CUDA0".to_string(), "CUDA1".to_string()];
+        let w = busy_gpu_warnings(&devices, &used);
+        // CUDA2 is full too, but this load puts nothing on it
+        assert_eq!(
+            w,
+            [
+                "CUDA0: 5.7 of 31.7 GiB free at load (26.0 GiB already in use or reserved, by other processes or other models this engine has loaded)"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_prompt_must_leave_room_to_generate() {
+        assert!(context_overflow(7, 8).is_none());
+        for len in [8, 9, 130_368] {
+            let s = context_overflow(len, 8).expect("overflow");
+            assert_eq!(s.code(), tonic::Code::OutOfRange);
+            assert!(
+                s.message()
+                    .starts_with(&format!("prompt is {len} tokens, context is 8"))
+            );
+        }
+    }
 }

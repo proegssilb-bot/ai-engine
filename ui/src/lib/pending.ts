@@ -25,6 +25,12 @@ export interface Intent {
   expert_cache_bytes: number
   allow_repack: boolean
   host_node?: number | null
+  copies?: Copies
+}
+/** Copies of the model served side by side (#17); no editor yet, kept as saved. */
+export interface Copies {
+  count: number
+  gpus?: number[][]
 }
 
 export interface EditState {
@@ -38,6 +44,8 @@ export interface EditState {
   /** tier key (gpuN, ram, disk) or null = llama.cpp's choice */
   embeddings: string | null
   output: string | null
+  /** carried over from the saved intent */
+  copies?: Copies
 }
 
 export function newState(): EditState {
@@ -114,6 +122,7 @@ export function toIntent(st: EditState, ctx: Ctx): Intent | null {
     expert_cache_bytes: Math.round(st.cacheGiB * (1 << 30)),
     allow_repack: false,
     host_node: ctx.sockets > 1 ? st.hostNode : null,
+    ...(st.copies ? { copies: st.copies } : {}),
   }
 }
 

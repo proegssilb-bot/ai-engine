@@ -7,6 +7,7 @@ use aie_proto::worker::generate_event::Event;
 use aie_proto::worker::generate_request::Input;
 use aie_proto::worker::{Chat, ChatMessage};
 use axum::Json;
+use axum::http::HeaderMap;
 use axum::http::StatusCode;
 use axum::response::sse::{Event as SseEvent, Sse};
 use axum::response::{IntoResponse, Response};
@@ -15,9 +16,8 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// OpenAI-style error body.
-fn err(e: ApiError) -> Response {
-    let code = StatusCode::from_u16(e.0).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+/// OpenAI-style error body: `{"error": {"message", "type", "code"}}`.
+fn error_body(e: &ApiError) -> Value {
     let kind = if e.0 == 404 {
         "not_found_error"
     } else if e.0 < 500 {
@@ -25,11 +25,22 @@ fn err(e: ApiError) -> Response {
     } else {
         "server_error"
     };
-    (
-        code,
-        Json(json!({ "error": { "message": e.1, "type": kind } })),
-    )
-        .into_response()
+    json!({ "error": { "message": e.1, "type": kind, "code": e.2 } })
+}
+
+fn err(e: ApiError) -> Response {
+    let code = StatusCode::from_u16(e.0).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    (code, Json(error_body(&e))).into_response()
+}
+
+/// OpenAI's `usage`, with the prompt tokens served from the cache (#18).
+fn usage(d: &aie_proto::worker::Done) -> Value {
+    json!({
+        "prompt_tokens": d.prompt_tokens,
+        "completion_tokens": d.completion_tokens,
+        "total_tokens": d.prompt_tokens + d.completion_tokens,
+        "prompt_tokens_details": { "cached_tokens": d.cached_tokens },
+    })
 }
 
 fn now() -> u64 {
@@ -72,9 +83,11 @@ pub struct Req {
     top_p: Option<f32>,
     seed: Option<i64>,
     stop: Option<Value>,
+    /// OpenAI's key for routing requests to the same prompt cache (#18).
+    prompt_cache_key: Option<String>,
 }
 
-fn options(d: &crate::Daemon, r: &Req) -> GenOptions {
+fn options(d: &crate::Daemon, r: &Req, headers: &HeaderMap) -> GenOptions {
     let mut s = default_sampling();
     if let Some(t) = r.temperature {
         s.temperature = t;
@@ -93,10 +106,14 @@ fn options(d: &crate::Daemon, r: &Req) -> GenOptions {
         stop: stop_list(r.stop.as_ref()),
         n_ctx: None,
         keep_alive: Some(d.cfg.keep_alive),
+        session: r
+            .prompt_cache_key
+            .clone()
+            .or_else(|| super::session_header(headers)),
     }
 }
 
-pub async fn chat(st: State, Body(r): Body<Req>) -> Response {
+pub async fn chat(st: State, headers: HeaderMap, Body(r): Body<Req>) -> Response {
     let mut messages = Vec::new();
     for m in &r.messages {
         let Some(role) = m.get("role").and_then(|x| x.as_str()) else {
@@ -114,7 +131,7 @@ pub async fn chat(st: State, Body(r): Body<Req>) -> Response {
     if messages.is_empty() {
         return err(ApiError::bad_request("messages is empty"));
     }
-    let o = options(&st.0, &r);
+    let o = options(&st.0, &r, &headers);
     respond(
         st,
         r.model,
@@ -126,7 +143,7 @@ pub async fn chat(st: State, Body(r): Body<Req>) -> Response {
     .await
 }
 
-pub async fn completions(st: State, Body(r): Body<Req>) -> Response {
+pub async fn completions(st: State, headers: HeaderMap, Body(r): Body<Req>) -> Response {
     let prompt = match &r.prompt {
         Some(Value::String(s)) => s.clone(),
         Some(Value::Array(a)) if a.len() == 1 && a[0].is_string() => {
@@ -134,7 +151,7 @@ pub async fn completions(st: State, Body(r): Body<Req>) -> Response {
         }
         _ => return err(ApiError::bad_request("prompt must be a string")),
     };
-    let o = options(&st.0, &r);
+    let o = options(&st.0, &r, &headers);
     respond(st, r.model, Input::Prompt(prompt), o, r.stream, false).await
 }
 
@@ -189,12 +206,12 @@ async fn respond(
                         } else {
                             chunk(json!({ "index": 0, "text": "", "finish_reason": fin }))
                         };
-                        c["usage"] = json!({ "prompt_tokens": d.prompt_tokens, "completion_tokens": d.completion_tokens, "total_tokens": d.prompt_tokens + d.completion_tokens });
+                        c["usage"] = usage(&d);
                         out.push(c);
                     }
                     None => {}
                 },
-                Err(e) => out.push(json!({ "error": { "message": e.1, "type": "server_error" } })),
+                Err(e) => out.push(error_body(&e)),
             }
             futures_util::stream::iter(out)
         });
@@ -214,7 +231,7 @@ async fn respond(
             Ok(e) => match e.event {
                 Some(Event::Text(t)) => text.push_str(&t),
                 Some(Event::Done(d)) => {
-                    let usage = json!({ "prompt_tokens": d.prompt_tokens, "completion_tokens": d.completion_tokens, "total_tokens": d.prompt_tokens + d.completion_tokens });
+                    let usage = usage(&d);
                     let choice = if chat {
                         json!({ "index": 0, "message": { "role": "assistant", "content": text }, "finish_reason": finish_reason(d.reason) })
                     } else {
@@ -234,4 +251,35 @@ fn rand_suffix() -> u64 {
     let mut h = std::collections::hash_map::RandomState::new().build_hasher();
     h.write_u64(now());
     h.finish()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn context_overflow_is_an_invalid_request_with_openais_code() {
+        let e = ApiError::from_worker(&tonic::Status::out_of_range(
+            "prompt is 9 tokens, context is 8",
+        ));
+        assert_eq!(e.0, 400);
+        assert_eq!(
+            error_body(&e),
+            json!({ "error": {
+                "message": "prompt is 9 tokens, context is 8",
+                "type": "invalid_request_error",
+                "code": "context_length_exceeded",
+            } })
+        );
+    }
+
+    #[test]
+    fn other_worker_errors_keep_their_kind() {
+        let bad = ApiError::from_worker(&tonic::Status::invalid_argument("bad template"));
+        assert_eq!((bad.0, bad.2), (400, None));
+        let internal = ApiError::from_worker(&tonic::Status::internal("decode failed"));
+        assert_eq!(internal.0, 500);
+        assert_eq!(error_body(&internal)["error"]["type"], "server_error");
+        assert_eq!(error_body(&internal)["error"]["code"], Value::Null);
+    }
 }

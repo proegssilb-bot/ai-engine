@@ -50,8 +50,10 @@ pub async fn live_stats(w: &Worker) -> Value {
     json!({
         "requests": st.requests,
         "prompt_tokens": st.prompt_tokens,
+        "cached_tokens": st.cached_tokens,
         "completion_tokens": st.completion_tokens,
-        "prefill_tps": rate(st.prompt_tokens, st.prefill_ns),
+        // only decoded tokens took prefill time
+        "prefill_tps": rate(st.prompt_tokens.saturating_sub(st.cached_tokens), st.prefill_ns),
         "decode_tps": rate(st.completion_tokens.saturating_sub(st.requests), st.decode_ns),
         "last_prefill_tps": st.last_prefill_tps,
         "last_decode_tps": st.last_decode_tps,
@@ -62,11 +64,30 @@ pub async fn live_stats(w: &Worker) -> Value {
     })
 }
 
-/// GET /api/aie/stats: every loaded model's live numbers.
+/// GET /api/aie/stats: every loaded model's live numbers, by model name:
+/// its first copy's, with every copy's under `copies` when it has several.
 pub async fn stats(st: State) -> Json<Value> {
     let mut out = serde_json::Map::new();
     for w in st.0.workers.list().await {
-        out.insert(w.name.clone(), live_stats(&w).await);
+        let mut s = live_stats(&w).await;
+        if let Value::Object(m) = &mut s {
+            m.insert("copy".into(), json!(w.copy));
+        }
+        match out.get_mut(&w.name) {
+            // list() gives a model's copies together, lowest first
+            Some(first) => {
+                if first.get("copies").is_none() {
+                    let me = first.clone();
+                    first["copies"] = json!([me]);
+                }
+                if let Some(Value::Array(all)) = first.get_mut("copies") {
+                    all.push(s);
+                }
+            }
+            None => {
+                out.insert(w.name.clone(), s);
+            }
+        }
     }
     Json(Value::Object(out))
 }
@@ -99,6 +120,19 @@ fn planned_by_subsystem(a: &Anatomy, plan: &Plan) -> BTreeMap<String, BTreeMap<S
         }
     }
     by_sub
+}
+
+/// What a running copy holds per device, with its GPUs numbered as the
+/// daemon sees them (a copy limited to GPU 1 calls it `CUDA0`).
+fn host_usage(a: &Anatomy, w: &Worker) -> Option<crate::apply::Usage> {
+    let plan = w.host_plan(serde_json::from_str::<Plan>(&w.status.plan_json).ok()?);
+    let mut m: Vec<aie_worker::Measured> = serde_json::from_str(&w.status.memory_json).ok()?;
+    for d in &mut m {
+        if d.kind == "device" {
+            d.name = w.host_device(&d.name);
+        }
+    }
+    Some(crate::apply::usage(a, &plan, &m))
 }
 
 /// How many GPUs an intent mentions (the daemon has no CUDA to ask).
@@ -198,6 +232,7 @@ pub async fn get_placement(
             "layers": a.layers,
             "moe": a.moe,
             "kv": a.kv,
+            "recurrent": a.recurrent,
             "bytes": a.total_bytes(),
             "subsystems": subsystems,
         },
@@ -271,6 +306,7 @@ pub async fn put_placement(st: State, Body(r): Body<PutReq>) -> Result<Json<Valu
         let a = anatomy(&res.path)?;
         let gpus = intent_gpus(i);
         aie_plan::plan(&a, i, gpus).map_err(|e| ApiError::bad_request(e.to_string()))?;
+        i.copies.check(gpus).map_err(ApiError::bad_request)?;
         // The socket must exist here (the daemon reads the same sysfs the workers do).
         let topo = aie_worker::numa::Topology::read(std::path::Path::new("/"));
         aie_worker::numa::choose(&topo, i.host_node, &[], &[]).map_err(ApiError::bad_request)?;
@@ -335,16 +371,24 @@ async fn prepare(st: &State, edits: Vec<Edit>) -> Vec<Prepared> {
                 return p;
             }
         };
-        let w = st.0.workers.get(&r.name).await;
-        if let Some(w) = &w
-            && let Ok(plan) = serde_json::from_str::<Plan>(&w.status.plan_json)
-            && let Ok(m) = serde_json::from_str::<Vec<aie_worker::Measured>>(&w.status.memory_json)
-        {
-            p.loaded = Some(crate::apply::usage(&a, &plan, &m));
+        // what unloading it frees: every copy's memory
+        let running = st.0.workers.copies(&r.name).await;
+        for w in &running {
+            if let Some(u) = host_usage(&a, w) {
+                let total = p.loaded.get_or_insert_with(Default::default);
+                for (dev, b) in u {
+                    *total.entry(dev).or_default() += b;
+                }
+            }
         }
+        let w = running.first();
         if let Some(i) = &e.intent {
             if let Err(err) = aie_plan::plan(&a, i, intent_gpus(i)) {
                 p.need = Err(err.to_string());
+                return p;
+            }
+            if let Err(err) = i.copies.check(intent_gpus(i)) {
+                p.need = Err(err);
                 return p;
             }
             let topo = aie_worker::numa::Topology::read(std::path::Path::new("/"));
@@ -355,7 +399,7 @@ async fn prepare(st: &State, edits: Vec<Edit>) -> Vec<Prepared> {
         }
         let n_ctx = match &e.intent {
             Some(i) => u32::try_from(i.n_ctx).unwrap_or(u32::MAX),
-            None => w.as_ref().map_or(st.0.cfg.n_ctx, |w| w.n_ctx),
+            None => w.map_or(st.0.cfg.n_ctx, |w| w.n_ctx),
         };
         let placement = match &e.intent {
             Some(i) => aie_worker::Placement::Intent { intent: i.clone() },
@@ -553,9 +597,20 @@ pub async fn machine(st: State) -> Result<Json<Value>, ApiError> {
         let Ok(plan) = serde_json::from_str::<Plan>(&w.status.plan_json) else {
             continue;
         };
+        // a copy limited to some GPUs numbers them from 0; show the daemon's numbers
+        let plan = w.host_plan(plan);
         let Ok(a) = anatomy(&w.model_path) else {
             continue;
         };
+        let mut memory =
+            serde_json::from_str::<Value>(&w.status.memory_json).unwrap_or(Value::Null);
+        for d in memory.as_array_mut().into_iter().flatten() {
+            if d["kind"] == "device"
+                && let Some(n) = d["name"].as_str()
+            {
+                d["name"] = json!(w.host_device(n));
+            }
+        }
         let by: BTreeMap<String, u64> = plan
             .bytes_by_tier(&a)
             .iter()
@@ -571,10 +626,11 @@ pub async fn machine(st: State) -> Result<Json<Value>, ApiError> {
         let host = live_stats(&w).await["host"].clone();
         models.push(json!({
             "model": w.name,
+            "copy": w.copy,
             "bytes_by_tier": by,
             "planned": planned_by_subsystem(&a, &plan),
             // what the live context allocated per device and on the host
-            "memory": serde_json::from_str::<Value>(&w.status.memory_json).unwrap_or(Value::Null),
+            "memory": memory,
             "n_ctx": w.n_ctx,
             "misplaced": w.status.misplaced,
             "store": store,
@@ -607,6 +663,8 @@ mod tests {
             context_train: None,
             moe: None,
             kv: None,
+            kv_heads_by_layer: vec![],
+            recurrent: None,
             parts: vec![
                 part("a", Subsystem::Attention, 10),
                 part("b", Subsystem::Attention, 20),

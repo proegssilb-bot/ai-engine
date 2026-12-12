@@ -253,3 +253,90 @@ fn llama_cpp_fit_runs_and_resolves_to_a_plan() {
     assert_eq!(tiers.len(), a.parts.len());
     assert!(f.settings.n_ctx >= 512);
 }
+
+/// A hybrid model's KV estimate against what llama.cpp allocates (issue #9).
+/// LFM2-350M has attention K/V in 6 of its 16 layers and a short-convolution
+/// state in the other 10. Uses `AIE_TEST_HYBRID_MODEL`, defaulting to
+/// LFM2-350M Q8_0 pulled into ~/aie-store; skips if the file isn't there.
+#[test]
+fn hybrid_kv_estimate_matches_llama_cpp() {
+    let path = std::env::var_os("AIE_TEST_HYBRID_MODEL")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            PathBuf::from(std::env::var("HOME").unwrap())
+                .join("aie-store/models/hf.co/LiquidAI/LFM2-350M-GGUF/Q8_0/LFM2-350M-Q8_0.gguf")
+        });
+    if !path.exists() {
+        eprintln!("skipping: no hybrid test model at {}", path.display());
+        return;
+    }
+    let a = Anatomy::from_gguf(&Gguf::open(&path).unwrap()).unwrap();
+    let kv = a.kv.unwrap();
+    assert!(kv.layers < a.layers, "{kv:?}");
+    let ctx = params();
+    let estimate: u64 = (0..a.layers)
+        .map(|l| a.kv_bytes(l, u64::from(ctx.n_ctx), 2) + a.recurrent_bytes(l))
+        .sum();
+    let measured: u64 = aie_llama::fit::measure(&path, &LoadOptions::cpu(), &ctx)
+        .unwrap()
+        .iter()
+        .map(|m| m.context)
+        .sum();
+    assert_eq!(estimate, measured);
+}
+
+#[test]
+fn a_prompt_that_continues_the_last_reuses_its_cache() {
+    let Some(path) = model_path() else { return };
+    let m = Arc::new(Model::load(&path, &LoadOptions::cpu()).unwrap());
+    let first = m
+        .tokenize(
+            "The capital of France is Paris. The capital of Spain is",
+            true,
+        )
+        .unwrap();
+    let longer = m
+        .tokenize(
+            "The capital of France is Paris. The capital of Spain is Madrid. The capital of Italy is",
+            true,
+        )
+        .unwrap();
+    let run = |ctx: &mut Context, prompt: &[i32]| {
+        ctx.generate(prompt, 8, &Sampling::greedy(), |_| true)
+            .unwrap()
+    };
+    // a fresh context: nothing to reuse
+    let mut fresh = Context::new(m.clone(), params()).unwrap();
+    let alone = run(&mut fresh, &longer);
+    assert_eq!(alone.reused_tokens, 0);
+
+    let mut ctx = Context::new(m.clone(), params()).unwrap();
+    let g = run(&mut ctx, &first);
+    let again = run(&mut ctx, &longer);
+    // the cache holds the prompt and what was generated, bar the last
+    // token (sampled but never decoded); the model may well have answered
+    // "Madrid." itself, so that can be reused too
+    let cached: Vec<i32> = first
+        .iter()
+        .chain(&g.tokens[..g.tokens.len() - 1])
+        .copied()
+        .collect();
+    let shared = cached
+        .iter()
+        .zip(&longer)
+        .take_while(|(a, b)| a == b)
+        .count();
+    assert!(shared >= first.len() - 1, "{shared}");
+    // (all but the last prompt token, whose logits are needed)
+    assert_eq!(again.reused_tokens, shared.min(longer.len() - 1));
+    // and the answer is the one it gives on its own
+    assert_eq!(again.tokens, alone.tokens);
+    // a prompt that starts differently starts over
+    let other = m.tokenize("Once upon a time", true).unwrap();
+    let o = run(&mut ctx, &other);
+    assert!(o.reused_tokens <= 1, "{}", o.reused_tokens);
+    // the same prompt twice reuses all but its last token
+    let twice = run(&mut ctx, &other);
+    assert_eq!(twice.reused_tokens, other.len() - 1);
+    assert_eq!(twice.tokens, o.tokens);
+}
