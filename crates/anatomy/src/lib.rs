@@ -507,7 +507,8 @@ fn indexer_kv_len(g: &Gguf, arch: &str) -> Result<u32, Error> {
         }
     };
     let rows = if pooled { 2 } else { 1 };
-    Ok(u32::try_from(key_len.saturating_mul(rows)).unwrap_or(u32::MAX))
+    u32::try_from(key_len.saturating_mul(rows))
+        .map_err(|_| Error::BadMetadata(format!("{key_name} is {key_len}, too large to be real")))
 }
 
 /// Bytes of recurrent state per layer for one sequence, in f32, as
