@@ -103,8 +103,8 @@ async fn serve_load_chat_place() {
         .json()
         .await
         .unwrap();
-    // exactly the ollama release whose API is served (0.8.0: before
-    // `think`), as a plain x.y.z that clients' version checks can parse
+    // exactly the ollama release whose API shapes are followed (0.8.0:
+    // before `think`), as a plain x.y.z that clients' version checks can parse
     assert_eq!(ver["version"], "0.8.0", "{ver}");
     let parts: Vec<u32> = ver["version"]
         .as_str()

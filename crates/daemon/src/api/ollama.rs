@@ -17,11 +17,15 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::time::{Duration, SystemTime};
 
-/// The ollama release whose API this compatibility layer targets. Clients
-/// compare `/api/version` against minimums of their own (Open WebUI refused
-/// old ollamas), so this is an ollama version, not ai-engine's. It must not
-/// claim more than is served: 0.9.0 added `think`, which this API doesn't
-/// handle until #11, so this stays at 0.8.0 until thinking is [`SERVED`].
+/// The ollama release whose API shapes this compatibility layer follows.
+/// Clients compare `/api/version` against minimums of their own (Open WebUI
+/// refused old ollamas), so this is an ollama version, not ai-engine's.
+/// Going lower to claim only what is served isn't useful: `tools` arrived in
+/// 0.3.0, so any version clients accept implies features this API doesn't
+/// handle yet. Known gaps up to 0.8.0: `tools`, `format` (structured output)
+/// and `images`; each model's `capabilities` in `/api/show` says what it
+/// really serves. This stays below 0.9.0, which added `think`, until thinking
+/// is in `SERVED` (#11).
 pub const OLLAMA_API_VERSION: &str = "0.8.0";
 
 pub async fn version() -> Json<Value> {
@@ -92,7 +96,7 @@ pub fn file_type_name(ft: u64) -> Option<&'static str> {
 const SERVED: &[&str] = &["completion"];
 
 /// ollama's `capabilities`, from what the chat templates can do (the
-/// default and any named variants), limited to what is [`SERVED`].
+/// default and any named variants), limited to what is in `SERVED`.
 pub fn capabilities<'a>(templates: impl IntoIterator<Item = &'a str>) -> Vec<&'static str> {
     let mut out = vec!["completion"];
     let templates: Vec<&str> = templates.into_iter().collect();
