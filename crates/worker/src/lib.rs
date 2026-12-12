@@ -642,9 +642,10 @@ pub async fn connect(
 }
 
 /// Whether a request with `key` may reuse the cache that a request with
-/// `owner` left: only when both come from the same client session.
+/// `owner` left: only when both come from the same client session, or
+/// neither has one (requests without a session share one cache).
 fn reuses_cache(owner: Option<u64>, key: Option<u64>) -> bool {
-    key.is_some() && owner == key
+    owner == key
 }
 
 #[cfg(test)]
@@ -657,7 +658,7 @@ mod tests {
         assert!(!reuses_cache(Some(7), Some(8)));
         assert!(!reuses_cache(None, Some(7)));
         assert!(!reuses_cache(Some(7), None));
-        assert!(!reuses_cache(None, None));
+        assert!(reuses_cache(None, None));
     }
 
     #[test]
