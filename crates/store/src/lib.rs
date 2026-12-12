@@ -8,6 +8,7 @@
 //! blobs/sha256/<hex>.partial                 an interrupted download, resumed next time
 //! manifests/hf.co/<owner>/<repo>/<TAG>.json  what a reference resolved to
 //! models/hf.co/<owner>/<repo>/<TAG>/<file>   symlinks with the original file names
+//! manifests/local/<NAME>/<TAG>.json          a file added with `ai-engine add`
 //! ```
 //!
 //! The symlink folder exists because llama.cpp finds the parts of a split
@@ -22,7 +23,7 @@ pub mod oci;
 mod reference;
 
 pub use oci::OciRef;
-pub use reference::{HfRef, ModelRef, ParseError};
+pub use reference::{HfRef, LocalRef, ModelRef, ParseError};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -51,6 +52,8 @@ pub enum Error {
         actual: String,
     },
     Manifest(String),
+    /// A file given to [`Store::add`] that can't be added as it is.
+    Invalid(String),
 }
 
 impl fmt::Display for Error {
@@ -88,6 +91,7 @@ impl fmt::Display for Error {
                 )
             }
             Error::Manifest(m) => write!(f, "bad manifest: {m}"),
+            Error::Invalid(m) => f.write_str(m),
         }
     }
 }
@@ -122,6 +126,13 @@ pub enum Source {
         /// Manifest digest the reference resolved to.
         digest: String,
     },
+    /// Added from a file already on this machine (`ai-engine add`).
+    Local {
+        name: String,
+        tag: String,
+        /// Where the first file was added from.
+        origin: String,
+    },
 }
 
 impl Source {
@@ -138,6 +149,7 @@ impl Source {
                 reference,
                 ..
             } => (PathBuf::from(registry).join(repository), reference.clone()),
+            Source::Local { name, tag, .. } => (PathBuf::from("local").join(name), tag.clone()),
         }
     }
 }
@@ -153,8 +165,19 @@ fn ref_key(r: &ModelRef) -> Option<(PathBuf, String)> {
             PathBuf::from(&o.registry).join(&o.repository),
             o.reference.clone(),
         )),
+        ModelRef::Added(l) => Some((PathBuf::from("local").join(&l.name), l.tag.clone())),
         ModelRef::Local(_) => None,
     }
+}
+
+/// How [`Store::add`] puts a file into the store.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AddMode {
+    /// Hard-link the file into the blobs (no copy, no extra space) when it
+    /// is on the store's filesystem, otherwise copy it.
+    LinkOrCopy,
+    /// Always copy, leaving the original independent of the store.
+    Copy,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -430,6 +453,102 @@ impl Store {
         Ok(())
     }
 
+    /// Add a GGUF that's already on this machine, every part of a split
+    /// model included, under `local/NAME:TAG`. Each file is hashed (so the
+    /// blobs stay content-addressed and shared with pulls of the same file),
+    /// then hard-linked into the blobs when `mode` allows and the file is on
+    /// the store's filesystem, or copied. A hard link shares the file:
+    /// editing the original in place would change the stored model.
+    pub async fn add(
+        &self,
+        first: &Path,
+        r: &LocalRef,
+        mode: AddMode,
+        progress: &mut (dyn FnMut(Progress) + Send),
+    ) -> Result<Model, Error> {
+        let first = std::fs::canonicalize(first)
+            .map_err(|e| Error::NotFound(format!("{}: {e}", first.display())))?;
+        let shards = {
+            let f = first.clone();
+            tokio::task::spawn_blocking(move || aie_gguf::open_shards(&f, true))
+                .await
+                .map_err(|e| Error::Manifest(e.to_string()))?
+                .map_err(|e| {
+                    Error::Invalid(format!("{}: not a usable GGUF: {e}", first.display()))
+                })?
+        };
+        let mut files = Vec::new();
+        for s in &shards {
+            let name = s
+                .path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            // Name the store's symlink like a GGUF, so a file from another
+            // engine's blob store (no extension) still looks like one, and
+            // split parts keep the names llama.cpp finds them by.
+            let link_name = if name.ends_with(".gguf") {
+                name.clone()
+            } else {
+                format!("{name}.gguf")
+            };
+            let (sha256, size) = hash_file(&s.path, &link_name, progress).await?;
+            self.place_blob(&s.path, &sha256, size, mode).await?;
+            files.push(FileEntry {
+                path: link_name,
+                sha256,
+                size,
+            });
+        }
+        let m = Manifest {
+            schema: 1,
+            name: r.to_string(),
+            source: Source::Local {
+                name: r.name.clone(),
+                tag: r.tag.clone(),
+                origin: first.display().to_string(),
+            },
+            files,
+            pulled_at: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0),
+        };
+        self.commit(&m)
+    }
+
+    /// Put `src` (hashed to `sha256`) into the blobs: nothing to do if the
+    /// blob is there, else a hard link, else a copy verified by size.
+    async fn place_blob(
+        &self,
+        src: &Path,
+        sha256: &str,
+        size: u64,
+        mode: AddMode,
+    ) -> Result<(), Error> {
+        let dest = self.blob_path(sha256);
+        if tokio::fs::metadata(&dest)
+            .await
+            .is_ok_and(|m| m.len() == size)
+        {
+            return Ok(());
+        }
+        if mode == AddMode::LinkOrCopy && tokio::fs::hard_link(src, &dest).await.is_ok() {
+            return Ok(());
+        }
+        let partial = dest.with_extension("partial");
+        let copied = tokio::fs::copy(src, &partial).await?;
+        if copied != size {
+            tokio::fs::remove_file(&partial).await.ok();
+            return Err(Error::Invalid(format!(
+                "{}: copied {copied} bytes, expected {size} (did it change while adding?)",
+                src.display()
+            )));
+        }
+        tokio::fs::rename(&partial, &dest).await?;
+        Ok(())
+    }
+
     /// Write the manifest and the symlink folder.
     fn commit(&self, m: &Manifest) -> Result<Model, Error> {
         let (ns, tag) = m.source.key();
@@ -512,7 +631,7 @@ impl Store {
     pub fn remove(&self, r: &ModelRef) -> Result<u64, Error> {
         let Some((ns, tag)) = ref_key(r) else {
             return Err(Error::Manifest(
-                "removing needs a tagged hf.co or registry reference".into(),
+                "removing needs a tagged hf.co, registry or local/ reference".into(),
             ));
         };
         let mp = self.manifest_path(&ns, &tag);
@@ -549,6 +668,44 @@ impl Store {
         }
         Ok(freed)
     }
+}
+
+/// SHA-256 and size of a file, reporting progress as `name`.
+async fn hash_file(
+    path: &Path,
+    name: &str,
+    progress: &mut (dyn FnMut(Progress) + Send),
+) -> Result<(String, u64), Error> {
+    let mut f = tokio::fs::File::open(path).await?;
+    let total = f.metadata().await?.len();
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 4 << 20];
+    let mut done = 0u64;
+    progress(Progress {
+        file: name.into(),
+        done,
+        total,
+    });
+    loop {
+        let n = f.read(&mut buf).await?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        done += n as u64;
+        progress(Progress {
+            file: name.into(),
+            done,
+            total,
+        });
+    }
+    if done != total {
+        return Err(Error::Invalid(format!(
+            "{}: read {done} bytes, expected {total} (did it change while adding?)",
+            path.display()
+        )));
+    }
+    Ok((hex(&hasher.finalize()), done))
 }
 
 pub(crate) fn hex(b: &[u8]) -> String {
