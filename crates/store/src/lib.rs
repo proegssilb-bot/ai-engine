@@ -199,6 +199,10 @@ pub struct Manifest {
     pub files: Vec<FileEntry>,
     /// Seconds since the epoch.
     pub pulled_at: u64,
+    /// The model's default options from its registry (ollama's params
+    /// layer), such as `temperature` and `top_k`. Empty when it has none.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub params: std::collections::BTreeMap<String, serde_json::Value>,
 }
 
 impl Manifest {
@@ -266,18 +270,11 @@ impl Store {
     ) -> Result<Model, Error> {
         let revision = hub.revision(&r.repo, "main").await?;
         let files = hub.files(&r.repo, &revision).await?;
-        let chosen = hf::select(&files, r.tag.as_deref())?;
-        let tag = match &r.tag {
-            Some(t) => t.clone(),
-            None => {
-                let offered = hf::tags(&files);
-                let stem = hf::stem_of(&chosen[0].path).unwrap_or_default();
-                offered
-                    .into_iter()
-                    .find(|t| stem.to_ascii_uppercase().ends_with(&t.to_ascii_uppercase()))
-                    .unwrap_or_default()
-            }
-        };
+        // the tag the files are chosen by is the one they're stored under,
+        // so it is never empty (an empty one would name the repo's folder,
+        // which holds every other tag)
+        let tag = hf::pick_tag(&files, r.tag.as_deref())?;
+        let chosen = hf::select(&files, Some(&tag))?;
 
         let mut entries = Vec::new();
         for f in &chosen {
@@ -305,6 +302,7 @@ impl Store {
                 revision,
             },
             files: entries,
+            params: Default::default(),
             pulled_at: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs())
@@ -320,7 +318,17 @@ impl Store {
         progress: &mut (dyn FnMut(Progress) + Send),
     ) -> Result<Model, Error> {
         let client = oci::Client::for_registry(&r.registry)?;
-        let (digest, layers) = client.resolve(r).await?;
+        let (digest, layers, params) = client.resolve_with_params(r).await?;
+        // Small and optional: a bad params layer doesn't stop the pull.
+        let params = match params {
+            Some(Ok(l)) => client.params(r, &l).await,
+            Some(Err(e)) => Err(e),
+            None => Ok(Default::default()),
+        }
+        .unwrap_or_else(|e| {
+            eprintln!("{r}: ignoring the params layer: {e}");
+            Default::default()
+        });
         let mut entries = Vec::new();
         for l in &layers {
             let url = client.blob_url(r, &format!("sha256:{}", l.sha256));
@@ -349,6 +357,7 @@ impl Store {
                 digest,
             },
             files: entries,
+            params,
             pulled_at: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs())
@@ -567,6 +576,8 @@ impl Store {
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs())
                 .unwrap_or(0),
+            // a local file has no generation_config.json to read
+            params: Default::default(),
         };
         let model = match self.commit(&m) {
             Ok(model) => model,
@@ -672,6 +683,13 @@ impl Store {
     /// anything fails first, the old one is left as it was.
     fn commit(&self, m: &Manifest) -> Result<Model, Error> {
         let (ns, tag) = m.source.key();
+        // the folder replaced below is the tag's own, never its repo's
+        if tag.is_empty() || tag == "." || tag == ".." || tag.contains('/') {
+            return Err(Error::Manifest(format!(
+                "{}: {tag:?} isn't a tag a model can be stored under",
+                m.name
+            )));
+        }
         let dir = self.model_dir(&ns, &tag);
         let parent = dir.parent().unwrap();
         std::fs::create_dir_all(parent)?;
