@@ -148,9 +148,24 @@ fn decide(cfg: &Config, anatomy: &aie_anatomy::Anatomy) -> Result<(Plan, Setting
             let fitted = aie_llama::fit::fit(&cfg.model, cfg.context.n_ctx, *n_ctx_min, *margin)
                 .map_err(|e| e.to_string())?;
             let s = fitted.settings;
-            let tensors = aie_plan::llama::resolve(anatomy, &s).map_err(|e| e.to_string())?;
+            // The prediction must split layers as llama.cpp will: with no
+            // split given (all zero, what the fit leaves when everything
+            // fits), it splits by each GPU's free memory. The settings
+            // passed to the load stay as the fit left them.
+            let mut predict = s.clone();
+            if predict.tensor_split.iter().all(|&x| x == 0.0) {
+                let free: Vec<f32> = aie_llama::devices()
+                    .iter()
+                    .filter(|d| d.is_gpu)
+                    .map(|d| d.free as f32)
+                    .collect();
+                if free.len() == predict.tensor_split.len() && free.iter().any(|&f| f > 0.0) {
+                    predict.tensor_split = free;
+                }
+            }
+            let tensors = aie_plan::llama::resolve(anatomy, &predict).map_err(|e| e.to_string())?;
             let plan = Plan {
-                layer_home: aie_plan::llama::resolve_layer_homes(anatomy, &s),
+                layer_home: aie_plan::llama::resolve_layer_homes(anatomy, &predict),
                 tensors,
                 n_ctx: s.n_ctx,
                 expert_cache_bytes: 0,
@@ -166,15 +181,14 @@ fn decide(cfg: &Config, anatomy: &aie_anatomy::Anatomy) -> Result<(Plan, Setting
 /// for and so what happened is the plan: each weight on the tier the load
 /// check found it on, and each layer at home on the GPU holding most of its
 /// attention and norm bytes (else in RAM). Also returns how many weights keep
-/// their predicted tier because the check never read them or found them in
-/// a device buffer outside the planner's tiers.
+/// their predicted tier because the check never located them: never read,
+/// seen only through run-time copies (host memory, but the file's mapping
+/// or a host buffer can't be told apart), or in a device buffer outside the
+/// planner's tiers.
 ///
-/// Host memory here is the model file's mapping (llama.cpp's fit never asks
-/// for the RAM tier's pinned buffer), so a weight seen only through a
-/// run-time copy is on the disk tier. A weight in a host buffer of
-/// llama.cpp's own (`CPU_REPACK`, `CUDA_Host`) is a copy held in RAM, and is
-/// counted there: it uses host memory that a placement check must not take
-/// for free.
+/// A weight in a host buffer of llama.cpp's own (`CPU_REPACK`, `CUDA_Host`)
+/// is held in RAM, and is counted there: it uses host memory that a
+/// placement check must not take for free.
 fn measured_plan(
     mut plan: Plan,
     report: &verify::Report,
@@ -188,9 +202,11 @@ fn measured_plan(
     for p in &anatomy.parts {
         let tier = match report.weights.get(&p.name) {
             Some(Where::Tier(t)) => *t,
-            Some(Where::HostViaCopy) => Tier::Disk,
             Some(Where::Buffer(b)) if host_buffer(b) => Tier::Ram,
-            Some(Where::Buffer(_)) | None => {
+            // seen only through copies: in host memory, but whether the
+            // file's mapping or a host buffer of llama.cpp's (CUDA_Host,
+            // with a GPU) isn't known, so the prediction stands
+            Some(Where::HostViaCopy | Where::Buffer(_)) | None => {
                 unmeasured += 1;
                 continue;
             }
@@ -776,7 +792,8 @@ mod tests {
         };
         let (plan, unmeasured) = measured_plan(predicted, &report, &a);
         assert_eq!(plan.tensors["blk.0.attn_q"], Tier::Gpu(0));
-        // seen only through a copy: the file mapping, since the fit never pins
+        // seen only through a copy: where in host memory isn't known, so
+        // the prediction stands (and it counts as unmeasured)
         assert_eq!(plan.tensors["blk.0.ffn_up"], Tier::Disk);
         // a host buffer of llama.cpp's own (a repacked copy) is RAM it uses
         assert_eq!(plan.tensors["blk.2.attn_q"], Tier::Ram);
@@ -784,7 +801,7 @@ mod tests {
         // prediction, and say so
         assert_eq!(plan.tensors["blk.2.ffn_up"], Tier::Disk);
         assert_eq!(plan.tensors["output"], Tier::Disk);
-        assert_eq!(unmeasured, 2);
+        assert_eq!(unmeasured, 3);
         // layer 2's attention is in host memory: at home in RAM
         assert_eq!(plan.layer_home, vec![Tier::Gpu(0), Tier::Gpu(1), Tier::Ram]);
     }

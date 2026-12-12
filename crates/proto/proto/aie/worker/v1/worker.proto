@@ -64,8 +64,9 @@ message StatusReply {
   // plan, so there's nothing to be misplaced against (misplaced is 0).
   bool plan_measured = 23;
   // With plan_measured: weights whose tier in plan_json is still llama.cpp's
-  // predicted one, because the check never read them or found them in a
-  // buffer outside the planner's tiers.
+  // predicted one, because the check never read them, found them in a
+  // device buffer outside the planner's tiers, or saw them only through
+  // run-time copies (host memory, but not which).
   uint32 unmeasured = 24;
 }
 

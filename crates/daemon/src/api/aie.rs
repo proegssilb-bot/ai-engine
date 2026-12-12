@@ -127,6 +127,14 @@ fn weights_on_gpus(a: &Anatomy, plan: Option<&Plan>, report: Option<&Value>) -> 
                 Some(t) => serde_json::from_value::<Tier>(t.clone())
                     .is_ok_and(|t| matches!(t, Tier::Gpu(_))),
                 None if seen.is_some_and(|w| w == "HostViaCopy") => false,
+                // a host buffer of llama.cpp's (CPU_REPACK, CUDA_Host) isn't VRAM
+                None if seen
+                    .and_then(|w| w.get("Buffer"))
+                    .and_then(Value::as_str)
+                    .is_some_and(|b| b.starts_with("CPU") || b.ends_with("_Host")) =>
+                {
+                    false
+                }
                 None => planned_gpu(&p.name),
             }
         })
@@ -780,6 +788,13 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(status_gpu_bytes(&a, &status), 10 + 20);
+        // b in a host buffer instead: host memory, whatever the plan says
+        let host = json!({ "weights": {
+            "a": { "Tier": { "Gpu": 1 } },
+            "b": { "Buffer": "CUDA_Host" },
+            "c": "HostViaCopy",
+        }});
+        assert_eq!(weights_on_gpus(&a, Some(&plan), Some(&host)), 10);
         // with no report, the plan is all there is
         let status = aie_proto::worker::StatusReply {
             placement_json: String::new(),
