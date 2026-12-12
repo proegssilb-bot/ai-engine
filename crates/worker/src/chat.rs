@@ -402,15 +402,22 @@ impl Template {
         ctx.insert("add_generation_prompt".into(), json!(true));
         ctx.insert("bos_token".into(), json!(self.bos));
         ctx.insert("eos_token".into(), json!(self.eos));
-        // "none"/"off" mean no thinking (llama-server does the same)
+        // "none"/"off" mean no thinking (llama-server does the same). Off is
+        // said both ways templates read it: `enable_thinking` (Qwen 3) and
+        // `reasoning_effort: "off"` (Qwen 4), whichever way it was asked.
         let effort = req.get("reasoning_effort").and_then(Json::as_str);
-        if matches!(effort, Some("none" | "off")) {
+        let enable = req.get("enable_thinking").and_then(Json::as_bool);
+        let off = matches!(effort, Some("none" | "off")) || enable == Some(false);
+        if off {
             ctx.insert("enable_thinking".into(), json!(false));
-        } else if let Some(e) = effort {
-            ctx.insert("reasoning_effort".into(), json!(e));
-        }
-        if let Some(b) = req.get("enable_thinking").and_then(Json::as_bool) {
-            ctx.insert("enable_thinking".into(), json!(b));
+            ctx.insert("reasoning_effort".into(), json!("off"));
+        } else {
+            if let Some(e) = effort {
+                ctx.insert("reasoning_effort".into(), json!(e));
+            }
+            if let Some(b) = enable {
+                ctx.insert("enable_thinking".into(), json!(b));
+            }
         }
         let t = self.env.get_template(TEMPLATE).map_err(|e| e.to_string())?;
         let mut out = Capped(Vec::new(), false);
@@ -754,6 +761,28 @@ mod tests {
         assert!(r.prompt.contains("<think>\n\n</think>"), "{}", r.prompt);
         // the block is closed, so the output starts as the answer
         assert!(!r.thinking_open);
+    }
+
+    #[test]
+    fn thinking_off_reaches_templates_that_read_the_effort() {
+        // a Qwen 4 style template: effort levels, "off" for none
+        let src =
+            "{% if reasoning_effort == 'off' %}OFF{% else %}{{ reasoning_effort }}{% endif %}";
+        let t = Template::new(src, "", "").unwrap();
+        let msgs = json!([{ "role": "user", "content": "hi" }]);
+        for off in [
+            json!({ "messages": msgs, "reasoning_effort": "none" }),
+            json!({ "messages": msgs, "reasoning_effort": "off" }),
+            json!({ "messages": msgs, "enable_thinking": false }),
+            // off wins over an effort level
+            json!({ "messages": msgs, "enable_thinking": false, "reasoning_effort": "high" }),
+        ] {
+            assert_eq!(t.render(&off).unwrap().prompt, "OFF", "{off}");
+        }
+        let r = t
+            .render(&json!({ "messages": msgs, "reasoning_effort": "xhigh" }))
+            .unwrap();
+        assert_eq!(r.prompt, "xhigh");
     }
 
     #[test]
